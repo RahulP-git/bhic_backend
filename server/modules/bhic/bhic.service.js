@@ -1,7 +1,8 @@
 import { AppError } from "../../common/errors.js";
+import { ObjectId } from "mongodb";
 import { moneyToRupees, parseDate, roundRupees, serialize, toObjectId } from "../../common/mongo.js";
 import { normalizeMobileNumber, optionalString, requireString } from "../../common/validation.js";
-import { getDatabase } from "../../db/mongo.js";
+import { getDatabase, withTransaction } from "../../db/mongo.js";
 import { createWhatsAppMessage } from "../../models/whatsapp-messages.model.js";
 import { createNotification, countNotifications, listNotifications, markAllNotificationsRead, markNotificationRead } from "../../models/notifications.model.js";
 import { countActiveMembers, countMembers, createMember, findMember, listMemberPreviews, listMembers, updateMember } from "../../models/group-members.model.js";
@@ -19,6 +20,8 @@ const now = () => new Date();
 const dateOnlyInTimezone = (date, timezone = "Asia/Kolkata") => new Date(date).toLocaleDateString("en-CA", { timeZone: timezone });
 const page = (value, fallback, max) => Math.min(Math.max(Number(value) || fallback, 1), max);
 const toPublic = (value) => serialize(value);
+const distributionItemBaseAmount = (item) => Number(item.amount ?? item.baseAmount ?? 0);
+const distributionItemPayableAmount = (item) => Number(item.totalAmount ?? item.finalAmount ?? item.amount ?? item.baseAmount ?? 0);
 
 // A manager is a real member of every group they own. This also repairs groups
 // created before manager membership was introduced, so all member-consuming
@@ -305,7 +308,7 @@ export const getGroupDetails = async (groupId, userId) => {
     ? Math.max(0, Math.floor((nextScheduledAt.getTime() - Date.now()) / 1000))
     : null;
   const totalMembers = members.length;
-  const totalAmount = roundRupees(group.totalBhicAmount || group.contributionAmount * group.memberLimit);
+  const totalAmount = roundRupees(currentCycle?.expectedTotal || group.totalBhicAmount || group.contributionAmount * group.memberLimit);
   const contributedAmount = roundRupees(currentCycle?.totalCollected || 0);
 
   return toPublic({
@@ -316,6 +319,7 @@ export const getGroupDetails = async (groupId, userId) => {
     nextDateTime: nextScheduledDateTime,
     timeRemainingSeconds,
     totalAmount,
+    baseTotalAmount: roundRupees(group.totalBhicAmount || group.contributionAmount * group.memberLimit),
     contributedAmount,
     totalMembers,
     declaredMemberCount: group.memberLimit,
@@ -335,6 +339,150 @@ export const getGroupDetails = async (groupId, userId) => {
       outstandingAmount: roundRupees(currentCycle.totalOutstanding || 0),
     } : null,
     members,
+  });
+};
+
+const getExpectedCycleDate = (group, bhishiNumber) => {
+  const first = scheduledDate(group.startDate, group.startTime, group.timezone);
+  const offset = Math.max(0, bhishiNumber - 1);
+  if (group.cyclePeriod === "MONTHLY") return addMonths(first, offset);
+  const intervalDays = group.cycleIntervalDays || (group.cyclePeriod === "WEEKLY" ? 7 : 1);
+  return addDays(first, intervalDays * offset);
+};
+
+export const createHistoricalCycleEntry = async (groupId, body, userId, requestId) => {
+  const group = await ensureGroup(groupId, userId);
+  const bhishiNumber = Number(body.bhishiNumber);
+  if (!Number.isInteger(bhishiNumber) || bhishiNumber < 1) throw new AppError("VALIDATION_ERROR", "bhishiNumber must be a positive integer", 400);
+  const eventDateTime = parseDate(body.eventDateTime, "eventDateTime");
+  if (eventDateTime >= now()) throw new AppError("VALIDATION_ERROR", "eventDateTime must be in the past", 400);
+  const database = getDatabase();
+  const existingCycle = await database.collection("cycles").findOne({ groupId: group._id, bhicNumber: bhishiNumber });
+
+  const expectedCycleDate = getExpectedCycleDate(group, bhishiNumber);
+  if (eventDateTime.getTime() !== expectedCycleDate.getTime()) {
+    throw new AppError("VALIDATION_ERROR", "eventDateTime must match the group's cycle period and start time", 400);
+  }
+
+  const totalAmount = existingCycle?.expectedTotal || group.totalBhicAmount;
+  if (body.totalAmount !== undefined && moneyToRupees(body.totalAmount, "totalAmount") !== totalAmount) {
+    throw new AppError("VALIDATION_ERROR", `totalAmount must equal the backend total ${totalAmount}`, 409);
+  }
+  const receivedAmount = moneyToRupees(body.receivedAmount, "receivedAmount");
+  if (totalAmount <= 0) throw new AppError("VALIDATION_ERROR", "totalAmount must be greater than zero", 400);
+  if (receivedAmount <= 0 || receivedAmount > totalAmount) throw new AppError("VALIDATION_ERROR", "receivedAmount must be greater than zero and cannot exceed totalAmount", 400);
+  const remainingAmount = roundRupees(totalAmount - receivedAmount);
+  const interestRate = body.interestRate === undefined ? 0 : Number(body.interestRate);
+  if (!Number.isFinite(interestRate) || interestRate < 0 || interestRate > 100) throw new AppError("VALIDATION_ERROR", "interestRate must be between 0 and 100", 400);
+
+  const winnerMemberId = toObjectId(body.winnerMemberId, "winnerMemberId");
+  const activeMembers = await listMembers(group._id, { membershipStatus: "ACTIVE" }, 0, 1000);
+  const membersById = new Map(activeMembers.map((member) => [member._id.toString(), member]));
+  const winnerMember = membersById.get(winnerMemberId.toString());
+  if (!winnerMember) throw new AppError("VALIDATION_ERROR", "winnerMemberId must be an active member of this group", 400);
+
+  const distributionItems = Array.isArray(body.distributionItems) ? body.distributionItems : [];
+  const seenMemberIds = new Set();
+  let distributedAmount = 0;
+  let interestAmount = 0;
+  const normalizedItems = distributionItems.map((item, index) => {
+    const memberId = toObjectId(item.memberId, `distributionItems[${index}].memberId`);
+    const memberKey = memberId.toString();
+    if (seenMemberIds.has(memberKey)) throw new AppError("DUPLICATE_MEMBER", `Member ${memberKey} appears more than once in distributionItems`, 409);
+    seenMemberIds.add(memberKey);
+    if (memberKey === winnerMemberId.toString()) throw new AppError("VALIDATION_ERROR", "Winner cannot be included in distributionItems", 409);
+    const member = membersById.get(memberKey);
+    if (!member) throw new AppError("VALIDATION_ERROR", `distributionItems member ${memberKey} must be an active group member`, 400);
+    const amount = moneyToRupees(item.amount, `distributionItems[${index}].amount`);
+    const itemInterestAmount = roundRupees((amount * interestRate) / 100);
+    const totalItemAmount = roundRupees(amount + itemInterestAmount);
+    distributedAmount += amount;
+    interestAmount += itemInterestAmount;
+    return { memberId, amount, interestRate, interestAmount: itemInterestAmount, totalAmount: totalItemAmount, status: "PAID", member };
+  });
+  distributedAmount = roundRupees(distributedAmount);
+  interestAmount = roundRupees(interestAmount);
+  if (distributedAmount !== remainingAmount) {
+    throw new AppError("VALIDATION_ERROR", `Distribution amount must equal remainingAmount ${remainingAmount}`, 409);
+  }
+
+  if (existingCycle && existingCycle.status !== "SCHEDULED") throw new AppError("DUPLICATE_BHISHI_NUMBER", "Bhishi number already exists", 409);
+  const duplicateDate = await database.collection("cycles").findOne({ groupId: group._id, scheduledStart: eventDateTime, ...(existingCycle ? { _id: { $ne: existingCycle._id } } : {}) });
+  if (duplicateDate) throw new AppError("DUPLICATE_BHISHI_DATE", "Bhishi date and time already exists", 409);
+
+  const cycleId = existingCycle?._id;
+  const winnerId = new ObjectId();
+  const distributionId = new ObjectId();
+  const settlementId = new ObjectId();
+  const completedAt = eventDateTime;
+  const cycle = {
+    groupId: group._id,
+    bhicNumber: bhishiNumber,
+    scheduledStart: eventDateTime,
+    actualStart: eventDateTime,
+    status: "COMPLETED",
+    historicalEntry: true,
+    expectedTotal: totalAmount,
+    totalCollected: totalAmount,
+    totalOutstanding: 0,
+    winnerId,
+    winnerBidAmount: remainingAmount,
+    winnerPayoutAmount: receivedAmount,
+    remainingAmount,
+    completedAt,
+    completionDecision: "HISTORICAL_ENTRY",
+    sourceAmount: remainingAmount,
+    contributionRequired: false,
+    skipContributionCollection: true,
+    amountSource: "HISTORICAL_ENTRY",
+    activeRuleVersion: group.activeRuleVersion || 1,
+    createdAt: existingCycle?.createdAt || now(),
+    updatedAt: now(),
+  };
+  const winner = {
+    _id: winnerId,
+    cycleId: cycleId || null,
+    groupId: group._id,
+    memberId: winnerMemberId,
+    winnerBidAmount: remainingAmount,
+    winnerPayoutAmount: receivedAmount,
+    remainingAmount,
+    selectedBy: userId,
+    selectedAt: eventDateTime,
+    status: "SELECTED",
+    historicalEntry: true,
+    createdAt: now(),
+  };
+
+  const saved = await withTransaction(async (session) => {
+    let savedCycle;
+    if (existingCycle) {
+      await database.collection("cycles").updateOne({ _id: existingCycle._id, status: "SCHEDULED" }, { $set: { ...cycle, winnerId, updatedAt: now() } }, { session });
+      savedCycle = await database.collection("cycles").findOne({ _id: existingCycle._id }, { session });
+      winner.cycleId = existingCycle._id;
+    } else {
+      const inserted = await database.collection("cycles").insertOne(cycle, { session });
+      savedCycle = { ...cycle, _id: inserted.insertedId };
+      winner.cycleId = inserted.insertedId;
+    }
+    await database.collection("winners").insertOne(winner, { session });
+    await database.collection("settlements").insertOne({ _id: settlementId, cycleId: savedCycle._id, groupId: group._id, expectedAmount: receivedAmount, actualAmount: receivedAmount, method: "OFFLINE", settledAt: eventDateTime, status: "SETTLED", historicalEntry: true, createdBy: userId, createdAt: now(), updatedAt: now() }, { session });
+    await database.collection("distributions").insertOne({ _id: distributionId, cycleId: savedCycle._id, groupId: group._id, sourceAmount: remainingAmount, status: "PUBLISHED", interestRate, totalDistributedAmount: distributedAmount, totalInterestAmount: interestAmount, totalPayableAmount: roundRupees(distributedAmount + interestAmount), undistributedAmount: 0, carryForwardAmount: 0, historicalEntry: true, ruleVersionId: group.activeRuleVersion || 1, createdBy: userId, createdAt: now(), updatedAt: now() }, { session });
+    if (normalizedItems.length) {
+      await database.collection("distribution_items").insertMany(normalizedItems.map(({ memberId, amount, interestRate: itemInterestRate, interestAmount: itemInterest, totalAmount: itemTotal }) => ({ distributionId, cycleId: savedCycle._id, memberId, amount, interestRate: itemInterestRate, interestAmount: itemInterest, totalAmount: itemTotal, status: "PAID", historicalEntry: true, createdAt: now(), updatedAt: now() })), { ordered: true, session });
+    }
+    const participants = activeMembers.map((member) => ({ cycleId: savedCycle._id, memberId: member._id, expectedContribution: 0, collectedAmount: 0, outstandingAmount: 0, collectionStatus: "PAID", eligibleForWinner: false, previousWinnerFlag: Boolean(member.wonCycleIds?.length), distributionStatus: "PAID", historicalEntry: true, createdAt: now(), updatedAt: now() }));
+    if (participants.length) await database.collection("cycle_participants").insertMany(participants, { ordered: true, session });
+    await database.collection("group_members").updateOne({ _id: winnerMemberId }, { $set: { allocationStatus: "ALLOCATED", updatedAt: now() }, $addToSet: { wonCycleIds: savedCycle._id } }, { session });
+    await database.collection("audit_logs").insertOne({ actorType: "MANAGER", actorId: userId, action: "HISTORICAL_CYCLE_CREATED", entityType: "CYCLE", entityId: savedCycle._id, requestId, afterSummary: { bhishiNumber, eventDateTime, totalAmount, receivedAmount, remainingAmount, distributedAmount, interestAmount }, createdAt: now() }, { session });
+    return { cycle: savedCycle, winner, settlementId, distributionId };
+  });
+
+  return toPublic({
+    cycle: saved.cycle,
+    winner: { ...saved.winner, memberName: winnerMember.fullName },
+    settlementId: saved.settlementId,
+    distribution: { distributionId: saved.distributionId, sourceAmount: remainingAmount, interestRate, totalDistributedAmount: distributedAmount, totalInterestAmount: interestAmount, totalPayableAmount: roundRupees(distributedAmount + interestAmount), remainingAmount },
   });
 };
 
@@ -497,8 +645,36 @@ export const getGroupMembers = async (groupId, query, userId) => {
       { normalizedPrimaryContact: { $regex: search, $options: "i" } },
     ];
   }
-  const [items, total] = await Promise.all([listMembers(group._id, filter, (pageNumber - 1) * limit, limit), countMembers(group._id, filter)]);
-  return { items: toPublic(items), total, page: pageNumber, pageSize: limit, hasNextPage: pageNumber * limit < total };
+  const [items, total, cycles, winners] = await Promise.all([
+    listMembers(group._id, filter, (pageNumber - 1) * limit, limit),
+    countMembers(group._id, filter),
+    listCycles(group._id),
+    listWinners(group._id),
+  ]);
+  const cycleNumbers = new Map(cycles.map((cycle) => [cycle._id.toString(), cycle.bhicNumber]));
+  const winnerByMember = new Map();
+  for (const winner of winners) {
+    const memberKey = winner.memberId.toString();
+    if (!winnerByMember.has(memberKey)) {
+      winnerByMember.set(memberKey, {
+        winnerBhishiNumber: cycleNumbers.get(winner.cycleId?.toString()) || null,
+        winnerCycleId: winner.cycleId,
+        winnerId: winner._id,
+      });
+    }
+  }
+  const responseItems = items.map((member) => {
+    const winner = winnerByMember.get(member._id.toString());
+    return {
+      ...member,
+      membershipStatus: member.membershipStatus,
+      status: winner ? "WINNER" : member.membershipStatus,
+      displayStatus: winner ? "WINNER" : member.membershipStatus,
+      isWinner: Boolean(winner),
+      ...(winner || {}),
+    };
+  });
+  return { items: toPublic(responseItems), total, page: pageNumber, pageSize: limit, hasNextPage: pageNumber * limit < total };
 };
 
 export const getGroupMember = async (groupId, memberId, userId) => {
@@ -512,7 +688,8 @@ export const getGroupMember = async (groupId, memberId, userId) => {
     getDatabase().collection("distribution_items").find({ memberId: member._id, status: { $ne: "CORRECTED" } }).toArray(),
   ]);
   const collectedTotal = collections.reduce((sum, item) => sum + item.amount, 0);
-  const receivedTotal = distributionItems.reduce((sum, item) => sum + (item.totalAmount || item.amount || 0), 0);
+  const receivedTotal = distributionItems.reduce((sum, item) => sum + distributionItemPayableAmount(item), 0);
+  const latestWinner = winners[0] || null;
   const cycleHistory = cycles.map((cycle) => ({
     cycleId: cycle._id,
     bhicNumber: cycle.bhicNumber,
@@ -523,6 +700,11 @@ export const getGroupMember = async (groupId, memberId, userId) => {
   }));
   return toPublic({
     ...member,
+    membershipStatus: member.membershipStatus,
+    status: latestWinner ? "WINNER" : member.membershipStatus,
+    displayStatus: latestWinner ? "WINNER" : member.membershipStatus,
+    isWinner: Boolean(latestWinner),
+    ...(latestWinner ? { winnerBhishiNumber: cycleHistory.find((cycle) => cycle.winner?._id?.toString() === latestWinner._id.toString())?.bhicNumber || null } : {}),
     collectionSummary: { total: collectedTotal, count: collections.length, totalCollected: collectedTotal },
     receivedSummary: { total: receivedTotal, count: distributionItems.length },
     winnerHistory: winners,
@@ -569,6 +751,68 @@ export const generateGroupSchedule = async (groupId, userId, requestId) => {
   return toPublic(await listCycles(group._id));
 };
 
+const getDistributionRecovery = async (cycleId) => {
+  const distribution = await findDistribution(cycleId);
+  if (!distribution || distribution.status !== "PUBLISHED") return null;
+  const items = await listDistributionItems(distribution._id);
+  const memberAmounts = new Map();
+  let totalPayableAmount = 0;
+  for (const item of items) {
+    const amount = distributionItemPayableAmount(item);
+    if (amount <= 0) continue;
+    memberAmounts.set(item.memberId.toString(), amount);
+    totalPayableAmount += amount;
+  }
+  if (totalPayableAmount <= 0) return null;
+  return { memberAmounts, totalPayableAmount: roundRupees(totalPayableAmount) };
+};
+
+const createOrUpdateCycleParticipants = async (cycle, members, group, recoveryAmounts = new Map()) => {
+  const existingParticipants = await listParticipants(cycle._id);
+  const records = members.map((member) => {
+    const recoveryAmount = recoveryAmounts?.get(member._id.toString()) || 0;
+    const expectedContribution = recoveryAmounts === null
+      ? 0
+      : roundRupees(group.contributionAmount + recoveryAmount);
+    return {
+      cycleId: cycle._id,
+      memberId: member._id,
+      expectedContribution,
+      regularContributionAmount: recoveryAmounts === null ? 0 : group.contributionAmount,
+      distributionRecoveryAmount: recoveryAmount,
+      regularCollectedAmount: 0,
+      distributionCollectedAmount: 0,
+      collectedAmount: 0,
+      outstandingAmount: expectedContribution,
+      collectionStatus: expectedContribution === 0 ? "PAID" : "UNPAID",
+      eligibleForWinner: true,
+      previousWinnerFlag: Boolean(member.wonCycleIds?.length),
+      distributionStatus: recoveryAmounts === null || recoveryAmount === 0 ? "NOT_REQUIRED" : "PENDING",
+      createdAt: now(),
+      updatedAt: now(),
+    };
+  });
+  if (!existingParticipants.length) {
+    if (records.length) await createParticipants(records);
+    return records;
+  }
+  for (const record of records) {
+    await updateParticipant(cycle._id, record.memberId, {
+      expectedContribution: record.expectedContribution,
+      regularContributionAmount: record.regularContributionAmount,
+      distributionRecoveryAmount: record.distributionRecoveryAmount,
+      regularCollectedAmount: record.regularCollectedAmount,
+      distributionCollectedAmount: record.distributionCollectedAmount,
+      outstandingAmount: record.expectedContribution,
+      collectionStatus: record.collectionStatus,
+      distributionStatus: record.distributionStatus,
+      eligibleForWinner: record.eligibleForWinner,
+      previousWinnerFlag: record.previousWinnerFlag,
+    });
+  }
+  return records;
+};
+
 export const startBhicCycle = async (cycleId, userId, requestId) => {
   const cycle = await ensureCycle(cycleId, userId);
   if (cycle.status !== "SCHEDULED") return toPublic(cycle);
@@ -578,14 +822,22 @@ export const startBhicCycle = async (cycleId, userId, requestId) => {
     groupId: cycle.groupId,
     bhicNumber: cycle.bhicNumber - 1,
   });
-  const canStartImmediately = Boolean(previousCycle && previousCycle.status === "COMPLETED" && previousCycle.completionDecision === "START_NEXT_CYCLE");
+  const previousDistributionRecovery = previousCycle
+    ? await getDistributionRecovery(previousCycle._id)
+    : null;
+  const canStartImmediately = Boolean(
+    previousCycle
+    && previousCycle.status === "COMPLETED"
+    && (previousCycle.completionDecision === "START_NEXT_CYCLE" || previousDistributionRecovery),
+  );
 
   if (!canStartImmediately && cycle.scheduledStart > now()) throw new AppError("INVALID_STATE", "Cycle cannot start before its scheduled time", 409);
   const group = await ensureGroup(cycle.groupId, userId);
   const members = await listMembers(group._id, { membershipStatus: "ACTIVE" }, 0, group.memberLimit);
   if (!members.length) throw new AppError("INVALID_STATE", "At least one active member is required", 409);
 
-  const skipContributionCollection = Boolean(cycle.skipContributionCollection);
+  const hasRecoveryCollection = Boolean(previousDistributionRecovery);
+  const skipContributionCollection = hasRecoveryCollection ? false : Boolean(cycle.skipContributionCollection);
 
   if (skipContributionCollection) {
     // No contributions required: skip member limit check and collection creation
@@ -595,6 +847,10 @@ export const startBhicCycle = async (cycleId, userId, requestId) => {
         cycleId: cycle._id,
         memberId: member._id,
         expectedContribution: 0,
+        regularContributionAmount: 0,
+        distributionRecoveryAmount: 0,
+        regularCollectedAmount: 0,
+        distributionCollectedAmount: 0,
         collectedAmount: 0,
         outstandingAmount: 0,
         collectionStatus: "PAID",
@@ -616,14 +872,12 @@ export const startBhicCycle = async (cycleId, userId, requestId) => {
     throw new AppError("INVALID_STATE", `Add all ${group.memberLimit - members.length} remaining member(s) before starting BHIC`, 409);
   }
   const existingParticipants = await listParticipants(cycle._id);
+  await createOrUpdateCycleParticipants(cycle, members, group, previousDistributionRecovery?.memberAmounts || new Map());
+  const recoveryTotal = previousDistributionRecovery?.totalPayableAmount || 0;
+  const expectedTotal = roundRupees(group.contributionAmount * members.length + recoveryTotal);
+  const cycleUpdates = { status: "COLLECTING_CONTRIBUTIONS", actualStart: now(), expectedTotal, totalOutstanding: expectedTotal };
   if (!existingParticipants.length) {
-    const participants = members.map((member) => ({ cycleId: cycle._id, memberId: member._id, expectedContribution: group.contributionAmount, collectedAmount: 0, outstandingAmount: group.contributionAmount, collectionStatus: "UNPAID", eligibleForWinner: true, previousWinnerFlag: Boolean(member.wonCycleIds?.length), distributionStatus: "PENDING", createdAt: now(), updatedAt: now() }));
-    await createParticipants(participants);
-  }
-  const cycleUpdates = { status: "COLLECTING_CONTRIBUTIONS", actualStart: now() };
-  if (!existingParticipants.length) {
-    cycleUpdates.expectedTotal = group.contributionAmount * members.length;
-    cycleUpdates.totalOutstanding = group.contributionAmount * members.length;
+    cycleUpdates.totalCollected = 0;
   }
   const updated = await updateCycle(cycle._id, cycleUpdates);
   await updateGroup(group._id, { currentCycleNumber: cycle.bhicNumber });
@@ -643,14 +897,35 @@ export const recordCashCollection = async (cycleId, body, userId, requestId) => 
   const amount = moneyToRupees(body.amount, "amount");
   if (!amount) throw new AppError("VALIDATION_ERROR", "amount must be greater than zero", 400);
   if (amount > participant.outstandingAmount) throw new AppError("AMOUNT_MISMATCH", "Collection cannot exceed the outstanding amount", 400);
+  const regularExpected = Number(participant.regularContributionAmount ?? participant.expectedContribution);
+  const regularCollected = Number(participant.regularCollectedAmount ?? Math.min(participant.collectedAmount, regularExpected));
+  const recoveryExpected = Number(participant.distributionRecoveryAmount ?? Math.max(participant.expectedContribution - regularExpected, 0));
+  const recoveryCollected = Number(participant.distributionCollectedAmount ?? Math.max(participant.collectedAmount - regularCollected, 0));
+  const regularOutstanding = Math.max(regularExpected - regularCollected, 0);
+  const recoveryOutstanding = Math.max(recoveryExpected - recoveryCollected, 0);
+  const collectionPhase = regularOutstanding > 0 ? "REGULAR_CONTRIBUTION" : "DISTRIBUTION_RECOVERY";
+  if (body.collectionPhase && body.collectionPhase !== collectionPhase) {
+    throw new AppError("INVALID_COLLECTION_PHASE", `Collection phase must be ${collectionPhase}`, 409);
+  }
+  const phaseOutstanding = collectionPhase === "REGULAR_CONTRIBUTION" ? regularOutstanding : recoveryOutstanding;
+  if (amount > phaseOutstanding) {
+    throw new AppError("AMOUNT_MISMATCH", `Collect the member contribution before distribution recovery; remaining phase amount is ${phaseOutstanding}`, 400);
+  }
   const method = body.method || "CASH";
   if (!["CASH", "OFFLINE"].includes(method)) throw new AppError("VALIDATION_ERROR", "method must be CASH or OFFLINE", 400);
   const collectedAt = body.collectedAt ? parseDate(body.collectedAt, "collectedAt") : now();
-  const item = { cycleId: cycle._id, groupId: cycle.groupId, memberId, amount, method, collectedAt, collectedBy: userId, reference: optionalString(body.reference, "reference", { max: 150 }), note: optionalString(body.note, "note", { max: 1000 }), status: "POSTED", createdAt: now(), updatedAt: now() };
+  const item = { cycleId: cycle._id, groupId: cycle.groupId, memberId, amount, collectionPhase, method, collectedAt, collectedBy: userId, reference: optionalString(body.reference, "reference", { max: 150 }), note: optionalString(body.note, "note", { max: 1000 }), status: "POSTED", createdAt: now(), updatedAt: now() };
   const result = await createCollection(item);
   const collectedAmount = participant.collectedAmount + amount;
   const outstandingAmount = participant.outstandingAmount - amount;
-  await updateParticipant(cycle._id, memberId, { collectedAmount, outstandingAmount, collectionStatus: outstandingAmount === 0 ? "PAID" : "PARTIAL" });
+  await updateParticipant(cycle._id, memberId, {
+    collectedAmount,
+    outstandingAmount,
+    regularCollectedAmount: regularCollected + (collectionPhase === "REGULAR_CONTRIBUTION" ? amount : 0),
+    distributionCollectedAmount: recoveryCollected + (collectionPhase === "DISTRIBUTION_RECOVERY" ? amount : 0),
+    distributionStatus: collectionPhase === "DISTRIBUTION_RECOVERY" && recoveryCollected + amount >= recoveryExpected ? "PAID" : participant.distributionStatus,
+    collectionStatus: outstandingAmount === 0 ? "PAID" : "PARTIAL",
+  });
   const newCollected = cycle.totalCollected + amount;
   const newOutstanding = Math.max(cycle.expectedTotal - newCollected, 0);
   const status = newOutstanding === 0 ? "READY_FOR_WINNER_SELECTION" : cycle.status;
@@ -826,28 +1101,16 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
   });
   await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "CYCLE_COMPLETED", entityType: "CYCLE", entityId: cycle._id, requestId });
 
-  // Determine if previous cycle has a published distribution with interest
-  const distribution = await findDistribution(cycle._id);
-  const hasPublishedDistribution = Boolean(distribution && distribution.status === "PUBLISHED");
-  let skipContributionCollection = true;
-  let nextCycleStatus = "READY_FOR_WINNER_SELECTION";
-  let nextExpectedTotal = adjustedSourceAmount;
-  let nextTotalOutstanding = 0;
-  const memberDistributedAmounts = new Map();
-
-  if (hasPublishedDistribution) {
-    const distributionItems = await listDistributionItems(distribution._id);
-    let sumOfDistributedTotals = 0;
-    for (const item of distributionItems) {
-      const totalAmount = item.totalAmount || item.amount || 0;
-      memberDistributedAmounts.set(item.memberId.toString(), totalAmount);
-      sumOfDistributedTotals += totalAmount;
-    }
-    skipContributionCollection = false;
-    nextCycleStatus = "COLLECTING_CONTRIBUTIONS";
-    nextExpectedTotal = group.contributionAmount * group.memberLimit + sumOfDistributedTotals;
-    nextTotalOutstanding = nextExpectedTotal;
-  }
+  // A published distribution creates a member-wise recovery collection in the next cycle.
+  const distributionRecovery = await getDistributionRecovery(cycle._id);
+  const hasPublishedDistribution = Boolean(distributionRecovery);
+  const skipContributionCollection = !hasPublishedDistribution;
+  const nextCycleStatus = hasPublishedDistribution ? "COLLECTING_CONTRIBUTIONS" : "READY_FOR_WINNER_SELECTION";
+  const nextExpectedTotal = hasPublishedDistribution
+    ? roundRupees(group.contributionAmount * group.memberLimit + distributionRecovery.totalPayableAmount)
+    : adjustedSourceAmount;
+  const nextTotalOutstanding = hasPublishedDistribution ? nextExpectedTotal : 0;
+  const memberDistributedAmounts = distributionRecovery?.memberAmounts || new Map();
 
   const nextCycleNumber = cycle.bhicNumber + 1;
   const existingCycles = await listCycles(group._id);
@@ -875,26 +1138,7 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
     nextCycle = await findCycle(insertedId);
 
     const members = await listMembers(group._id, { membershipStatus: "ACTIVE" }, 0, group.memberLimit);
-    if (members.length) {
-      const participants = members.map((member) => {
-        const distributedTotal = memberDistributedAmounts.get(member._id.toString()) || 0;
-        const expectedContribution = skipContributionCollection ? 0 : group.contributionAmount + distributedTotal;
-        return {
-          cycleId: nextCycle._id,
-          memberId: member._id,
-          expectedContribution,
-          collectedAmount: 0,
-          outstandingAmount: expectedContribution,
-          collectionStatus: skipContributionCollection ? "PAID" : "UNPAID",
-          eligibleForWinner: true,
-          previousWinnerFlag: Boolean(member.wonCycleIds?.length),
-          distributionStatus: "PENDING",
-          createdAt: now(),
-          updatedAt: now(),
-        };
-      });
-      await createParticipants(participants);
-    }
+    if (members.length) await createOrUpdateCycleParticipants(nextCycle, members, group, hasPublishedDistribution ? memberDistributedAmounts : null);
   } else {
     await updateCycle(nextCycle._id, {
       sourceAmount: nextExpectedTotal,
@@ -910,27 +1154,7 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
     nextCycle = await findCycle(nextCycle._id);
 
     const members = await listMembers(group._id, { membershipStatus: "ACTIVE" }, 0, group.memberLimit);
-    const existingParticipants = await listParticipants(nextCycle._id);
-    if (members.length && !existingParticipants.length) {
-      const participants = members.map((member) => {
-        const distributedTotal = memberDistributedAmounts.get(member._id.toString()) || 0;
-        const expectedContribution = skipContributionCollection ? 0 : group.contributionAmount + distributedTotal;
-        return {
-          cycleId: nextCycle._id,
-          memberId: member._id,
-          expectedContribution,
-          collectedAmount: 0,
-          outstandingAmount: expectedContribution,
-          collectionStatus: skipContributionCollection ? "PAID" : "UNPAID",
-          eligibleForWinner: true,
-          previousWinnerFlag: Boolean(member.wonCycleIds?.length),
-          distributionStatus: "PENDING",
-          createdAt: now(),
-          updatedAt: now(),
-        };
-      });
-      await createParticipants(participants);
-    }
+    if (members.length) await createOrUpdateCycleParticipants(nextCycle, members, group, hasPublishedDistribution ? memberDistributedAmounts : null);
   }
 
   await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "NEXT_CYCLE_CREATED", entityType: "CYCLE", entityId: nextCycle._id, requestId, afterSummary: { cycleNumber: nextCycleNumber, skipContributionCollection, expectedTotal: nextExpectedTotal } });
@@ -996,9 +1220,9 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
   for (const item of items) {
     const memberObjectId = toObjectId(item.memberId, "memberId");
     const member = await findMember(memberObjectId, cycle.groupId);
-    const amount = item.amount || item.finalAmount || 0;
-    const interestAmount = item.interestAmount || 0;
-    const totalAmount = item.totalAmount || amount + interestAmount;
+    const amount = distributionItemBaseAmount(item);
+    const interestAmount = Number(item.interestAmount ?? 0);
+    const totalAmount = distributionItemPayableAmount(item) || amount + interestAmount;
     transformedItems.push({
       memberId: item.memberId,
       memberName: member ? member.fullName : null,
@@ -1010,9 +1234,11 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
       isWinner: winner && item.memberId.toString() === winner.memberId.toString(),
     });
   }
-  const totalDistributedAmount = distribution.totalDistributedAmount !== undefined ? distribution.totalDistributedAmount : transformedItems.reduce((sum, item) => sum + item.amount, 0);
+  const totalDistributedAmount = distribution.totalDistributedAmount !== undefined
+    ? distribution.totalDistributedAmount
+    : transformedItems.reduce((sum, item) => sum + item.amount, 0);
   const totalInterestAmount = distribution.totalInterestAmount !== undefined ? distribution.totalInterestAmount : transformedItems.reduce((sum, item) => sum + item.interestAmount, 0);
-  const totalPayableAmount = distribution.totalPayableAmount !== undefined ? distribution.totalPayableAmount : totalDistributedAmount + totalInterestAmount;
+  const totalPayableAmount = distribution.totalPayableAmount !== undefined ? distribution.totalPayableAmount : transformedItems.reduce((sum, item) => sum + item.totalAmount, 0);
   const undistributedAmount = distribution.undistributedAmount !== undefined ? distribution.undistributedAmount : distribution.sourceAmount - totalDistributedAmount;
   const carryForwardAmount = distribution.carryForwardAmount !== undefined ? distribution.carryForwardAmount : undistributedAmount;
   return {
@@ -1122,35 +1348,11 @@ export const completeBhicCycle = async (cycleId, userId, requestId) => {
   const cycle = await ensureCycle(cycleId, userId);
   if (cycle.status === "COMPLETED") return toPublic(cycle);
   if (cycle.status !== "DISTRIBUTION_PUBLISHED") throw new AppError("INVALID_STATE", "Distribution must be published before completing the cycle", 409);
-  const winner = await findWinner(cycle._id);
-  if (!winner) throw new AppError("INVALID_STATE", "Winner is required before completing the cycle", 409);
-  await getDatabase().collection("group_members").updateOne(
-    { _id: winner.memberId },
-    { $set: { allocationStatus: "ALLOCATED", updatedAt: now() }, $addToSet: { wonCycleIds: cycle._id } },
-  );
-  const updated = await updateCycle(cycle._id, { status: "COMPLETED", completedAt: now() });
-  const completedGroup = await findGroupById(cycle.groupId);
-  const completedWinner = await findMember(winner.memberId, cycle.groupId);
-  await notifyManagerAndQueueMemberWhatsApp({
-    managerUserId: userId,
-    groupId: cycle.groupId,
-    cycleId: cycle._id,
-    type: "CYCLE_COMPLETED",
-    title: "Bhishi completed",
-    body: `Bhishi ${cycle.bhicNumber} in ${completedGroup?.name || "your group"} has been completed`,
-    templateId: "cycle-completed",
-    dedupeKey: `CYCLE_COMPLETED:${cycle._id.toString()}`,
-    content: {
-      groupName: completedGroup?.name || null,
-      bhishiNumber: cycle.bhicNumber,
-      winnerName: completedWinner?.fullName || null,
-      winnerAmount: winner.winnerPayoutAmount,
-      completedAt: updated.value?.completedAt || updated.completedAt || new Date(),
-    },
-    createdBy: userId,
-  });
-  await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "CYCLE_COMPLETED", entityType: "CYCLE", entityId: cycle._id, requestId });
-  return toPublic(updated.value || updated);
+  // Keep the documented /complete API in sync with the next-cycle recovery flow.
+  // The decision service performs the same completion atomically and prepares the
+  // next cycle with member-wise distribution recovery amounts when applicable.
+  await completionDecision(cycleId, { decision: "START_NEXT_CYCLE" }, userId, requestId);
+  return toPublic(await findCycle(cycle._id));
 };
 
 export const getGroupDashboard = async (groupId, userId) => {
@@ -1176,6 +1378,17 @@ export const getGroupDashboard = async (groupId, userId) => {
     : [];
   const winnerNames = new Map(winnerMembers.map((member) => [member._id.toString(), member.fullName]));
   const cycleNumbers = new Map(cycles.map((cycle) => [cycle._id.toString(), cycle.bhicNumber]));
+  const winnerByMember = new Map();
+  for (const winner of winners) {
+    const memberKey = winner.memberId.toString();
+    if (!winnerByMember.has(memberKey)) {
+      winnerByMember.set(memberKey, {
+        winnerBhishiNumber: cycleNumbers.get(winner.cycleId?.toString()) || null,
+        winnerCycleId: winner.cycleId,
+        winnerId: winner._id,
+      });
+    }
+  }
   const winnerHistory = winners.map((winner) => ({
     winnerId: winner._id,
     memberId: winner.memberId,
@@ -1197,13 +1410,18 @@ export const getGroupDashboard = async (groupId, userId) => {
   const memberPreview = members.map((member) => {
     const fullName = member.fullName || "";
     const initials = fullName.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0].toUpperCase()).join("");
+    const winner = winnerByMember.get(member._id.toString());
     return {
       memberId: member._id,
       fullName,
       initials,
       mobileNumber: member.primaryContactNumber || null,
       ...(member.photoUrl ? { photoUrl: member.photoUrl } : {}),
-      status: member.membershipStatus,
+      membershipStatus: member.membershipStatus,
+      status: winner ? "WINNER" : member.membershipStatus,
+      displayStatus: winner ? "WINNER" : member.membershipStatus,
+      isWinner: Boolean(winner),
+      ...(winner || {}),
       collectionStatus: memberStatus.get(member._id.toString()) || null,
     };
   });
@@ -1217,7 +1435,8 @@ export const getGroupDashboard = async (groupId, userId) => {
       memberLimit: group.memberLimit,
     },
     summary: {
-      totalFund: group.totalBhicAmount,
+      totalFund: currentCycle?.expectedTotal || group.totalBhicAmount,
+      baseTotalFund: group.totalBhicAmount,
       totalCollected: currentCycle?.totalCollected || 0,
       totalOutstanding: currentCycle?.totalOutstanding || 0,
       totalMembers: memberCount,

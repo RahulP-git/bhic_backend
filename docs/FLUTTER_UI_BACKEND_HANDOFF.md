@@ -950,6 +950,30 @@ GET /api/v1/groups/{groupId}/cycles
 GET /api/v1/cycles/{cycleId}
 ```
 
+### Historical completed Bhishi entry
+
+For an already completed Bhishi that was not recorded through the live workflow:
+
+```http
+POST /api/v1/groups/{groupId}/historical-cycles
+```
+
+```json
+{
+  "bhishiNumber": 3,
+  "eventDateTime": "2026-10-15T19:30:00+05:30",
+  "winnerMemberId": "member-id",
+  "receivedAmount": 85000,
+  "interestRate": 2,
+  "distributionItems": [
+    { "memberId": "member-id-1", "amount": 7500 },
+    { "memberId": "member-id-2", "amount": 7500 }
+  ]
+}
+```
+
+`receivedAmount` is the amount paid to the winner. The backend calculates `remainingAmount = totalAmount - receivedAmount` and requires the sum of all `distributionItems.amount` values to equal `remainingAmount` exactly. The backend calculates interest and payable totals. Bhishi number, date/time, winner membership, duplicate distribution members, and all amount totals are validated before saving. If a generated `SCHEDULED` placeholder already exists for that Bhishi number, it is converted into the historical completed record instead of creating a duplicate cycle.
+
 History should show completed cycles ordered by BHIC number, including winner and distribution summary. Previous winners must be excluded from future eligible winner responses by backend logic.
 
 The My Groups, Bhishi History, Next Bhishi Details, Notifications, Profile/Settings, Vyavhar, and message/chat screens should reuse the existing group, cycle, notification, profile, and WhatsApp resources where applicable. Flutter must not invent separate financial state or calculate authoritative totals locally.

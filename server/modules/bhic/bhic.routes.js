@@ -12,6 +12,7 @@ import {
   correctCashCollection,
   createBhicGroup,
   createDistributionDraft,
+  createHistoricalCycleEntry,
   generateGroupSchedule,
   getCollectionSummary,
   getCollections,
@@ -53,6 +54,7 @@ bhicRouter.get("/groups/:groupId", asyncHandler(async (req, res) => successRespo
 bhicRouter.get("/groups/:groupId/details", asyncHandler(async (req, res) => successResponse(res, await getGroupDetails(req.params.groupId, req.auth.user._id))));
 bhicRouter.patch("/groups/:groupId", asyncHandler(async (req, res) => successResponse(res, await updateBhicGroup(req.params.groupId, req.body, req.auth.user._id, req.requestId))));
 bhicRouter.get("/groups/:groupId/dashboard", asyncHandler(async (req, res) => successResponse(res, await getGroupDashboard(req.params.groupId, req.auth.user._id))));
+bhicRouter.post("/groups/:groupId/historical-cycles", asyncHandler(async (req, res) => successResponse(res, await createHistoricalCycleEntry(req.params.groupId, req.body, req.auth.user._id, req.requestId), 201)));
 bhicRouter.post("/groups/:groupId/close", asyncHandler(async (req, res) => successResponse(res, await closeBhicGroup(req.params.groupId, req.body?.reason, req.auth.user._id, req.requestId))));
 
 bhicRouter.post("/groups/:groupId/members", asyncHandler(async (req, res) => successResponse(res, await addGroupMember(req.params.groupId, req.body, req.auth.user, req.requestId), 201)));

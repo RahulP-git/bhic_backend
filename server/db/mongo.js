@@ -22,3 +22,16 @@ export const closeDatabase = async () => {
   await client.close();
   database = undefined;
 };
+
+export const withTransaction = async (callback) => {
+  const session = client.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await callback(session);
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+};

@@ -16,6 +16,9 @@ import { ensureSessionIndexes } from "./models/sessions.model.js";
 import { ensureSubscriptionIndexes, createPlanIfMissing } from "./models/subscriptions.model.js";
 import { ensureNotificationIndexes } from "./models/notifications.model.js";
 import { ensureWhatsAppIndexes } from "./models/whatsapp-messages.model.js";
+import { ensureSettlementIndexes } from "./models/settlements.model.js";
+import { ensureDistributionIndexes } from "./models/distributions.model.js";
+import { ensureParticipantIndexes } from "./models/cycle-participants.model.js";
 import { startReminderScheduler } from "./jobs/reminder.scheduler.js";
 
 export const createApp = () => {
@@ -76,6 +79,9 @@ export const startServer = async () => {
     ensureSubscriptionIndexes(),
     ensureNotificationIndexes(),
     ensureWhatsAppIndexes(),
+    ensureSettlementIndexes(),
+    ensureDistributionIndexes(),
+    ensureParticipantIndexes(),
     createPlanIfMissing(),
   ]);
   const app = createApp();
