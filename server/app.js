@@ -19,6 +19,11 @@ import { ensureWhatsAppIndexes } from "./models/whatsapp-messages.model.js";
 import { ensureSettlementIndexes } from "./models/settlements.model.js";
 import { ensureDistributionIndexes } from "./models/distributions.model.js";
 import { ensureParticipantIndexes } from "./models/cycle-participants.model.js";
+import { ensureGroupIndexes } from "./models/groups.model.js";
+import { ensureMemberIndexes } from "./models/group-members.model.js";
+import { ensureCycleIndexes } from "./models/cycles.model.js";
+import { ensureWinnerIndexes } from "./models/winners.model.js";
+import { ensureCollectionIndexes } from "./models/cash-collections.model.js";
 import { startReminderScheduler } from "./jobs/reminder.scheduler.js";
 
 export const createApp = () => {
@@ -43,6 +48,11 @@ export const createApp = () => {
     } catch (error) {
       next(error);
     }
+  });
+  // Liveness must not wait for MongoDB. Use this endpoint for Render's health
+  // check; /health remains the readiness/database check.
+  app.get("/api/v1/health/live", (req, res) => {
+    successResponse(res, { service: "bhic-backend", status: "alive" });
   });
   app.get("/api/health", async (req, res, next) => {
     try {
@@ -82,6 +92,11 @@ export const startServer = async () => {
     ensureSettlementIndexes(),
     ensureDistributionIndexes(),
     ensureParticipantIndexes(),
+    ensureGroupIndexes(),
+    ensureMemberIndexes(),
+    ensureCycleIndexes(),
+    ensureWinnerIndexes(),
+    ensureCollectionIndexes(),
     createPlanIfMissing(),
   ]);
   const app = createApp();
