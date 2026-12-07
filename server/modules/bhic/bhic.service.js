@@ -305,6 +305,7 @@ export const getGroupDetails = async (groupId, userId) => {
   const currentCycle = cycles.find((cycle) => !["COMPLETED", "CANCELLED"].includes(cycle.status))
     || cycles[cycles.length - 1]
     || null;
+  const workflow = getWorkflowState(cycles);
   const nextScheduledDateTime = currentCycle?.scheduledStart || null;
   const nextScheduledAt = nextScheduledDateTime ? new Date(nextScheduledDateTime) : null;
   const timeRemainingSeconds = nextScheduledAt
@@ -349,6 +350,7 @@ export const getGroupDetails = async (groupId, userId) => {
       openingRemainingAmount: roundRupees(currentCycle.openingRemainingAmount || 0),
       remainingAmount,
     } : null,
+    workflow,
     members,
   });
 };
@@ -778,6 +780,49 @@ const getDistributionRecovery = async (cycleId) => {
   return { memberAmounts, totalPayableAmount: roundRupees(totalPayableAmount) };
 };
 
+// The dashboard is also the resume point after an app restart.  Keep this
+// derived from persisted cycle state so the client never has to guess which
+// screen should be opened next.
+const getWorkflowState = (cycles) => {
+  const ordered = [...cycles].sort((a, b) => (a.bhicNumber || 0) - (b.bhicNumber || 0));
+  const pending = ordered.find((cycle) => {
+    if (cycle.status === "DISTRIBUTION_PENDING") return true;
+    if (cycle.status === "DISTRIBUTION_PUBLISHED") return true;
+    if (cycle.status === "READY_FOR_WINNER_SELECTION") return true;
+    if (cycle.status === "COLLECTING_CONTRIBUTIONS") return true;
+    return false;
+  });
+  if (!pending) return null;
+
+  let actionRequired = "COLLECT_CONTRIBUTIONS";
+  if (pending.status === "DISTRIBUTION_PENDING") {
+    actionRequired = pending.completionDecision === "DISTRIBUTE_REMAINING"
+      ? "DISTRIBUTE_REMAINING"
+      : "COMPLETE_CYCLE_DECISION";
+  } else if (pending.status === "DISTRIBUTION_PUBLISHED") {
+    actionRequired = "FINALIZE_CYCLE";
+  } else if (pending.status === "READY_FOR_WINNER_SELECTION") {
+    actionRequired = "SELECT_WINNER";
+  }
+
+  const pendingCycle = {
+    cycleId: pending._id,
+    bhicNumber: pending.bhicNumber,
+    status: pending.status,
+    remainingAmount: roundRupees(pending.remainingAmount ?? pending.openingRemainingAmount ?? 0),
+    completionDecision: pending.completionDecision || null,
+  };
+  return {
+    // pendingAction/pendingCycle are the public resume contract. Keep the
+    // legacy flat fields for clients that already consume actionRequired.
+    pendingAction: actionRequired,
+    pendingCycle,
+    resumeWorkflow: true,
+    actionRequired,
+    ...pendingCycle,
+  };
+};
+
 const createOrUpdateCycleParticipants = async (cycle, members, group, recoveryAmounts = new Map()) => {
   const existingParticipants = await listParticipants(cycle._id);
   const records = members.map((member) => {
@@ -807,16 +852,25 @@ const createOrUpdateCycleParticipants = async (cycle, members, group, recoveryAm
     if (records.length) await createParticipants(records);
     return records;
   }
+  const existingByMember = new Map(existingParticipants.map((item) => [item.memberId.toString(), item]));
   for (const record of records) {
+    const existing = existingByMember.get(record.memberId.toString());
+    const collectedAmount = Number(existing?.collectedAmount ?? 0);
+    const regularCollectedAmount = Number(existing?.regularCollectedAmount ?? 0);
+    const distributionCollectedAmount = Number(existing?.distributionCollectedAmount ?? 0);
+    const outstandingAmount = Math.max(record.expectedContribution - collectedAmount, 0);
     await updateParticipant(cycle._id, record.memberId, {
       expectedContribution: record.expectedContribution,
       regularContributionAmount: record.regularContributionAmount,
       distributionRecoveryAmount: record.distributionRecoveryAmount,
-      regularCollectedAmount: record.regularCollectedAmount,
-      distributionCollectedAmount: record.distributionCollectedAmount,
-      outstandingAmount: record.expectedContribution,
-      collectionStatus: record.collectionStatus,
-      distributionStatus: record.distributionStatus,
+      regularCollectedAmount,
+      distributionCollectedAmount,
+      collectedAmount,
+      outstandingAmount,
+      collectionStatus: outstandingAmount === 0 ? "PAID" : collectedAmount > 0 ? "PARTIAL" : "UNPAID",
+      distributionStatus: record.distributionRecoveryAmount > 0
+        ? (distributionCollectedAmount >= record.distributionRecoveryAmount ? "PAID" : "PENDING")
+        : "NOT_REQUIRED",
       eligibleForWinner: record.eligibleForWinner,
       previousWinnerFlag: record.previousWinnerFlag,
     });
@@ -833,15 +887,18 @@ export const startBhicCycle = async (cycleId, userId, requestId) => {
     groupId: cycle.groupId,
     bhicNumber: cycle.bhicNumber - 1,
   });
-  const previousDistributionRecovery = previousCycle
-    ? await getDistributionRecovery(previousCycle._id)
-    : null;
   const canStartImmediately = Boolean(
     previousCycle
     && previousCycle.status === "COMPLETED"
-    && (previousCycle.completionDecision === "START_NEXT_CYCLE" || previousDistributionRecovery),
+    && ["START_NEXT_CYCLE", "HISTORICAL_ENTRY"].includes(previousCycle.completionDecision),
   );
 
+  // A scheduled date is not a completion decision.  This guard prevents a
+  // pre-generated schedule from bypassing the previous cycle's workflow when
+  // the manager closes or skips the app.
+  if (cycle.bhicNumber > 1 && !canStartImmediately) {
+    throw new AppError("PREVIOUS_CYCLE_INCOMPLETE", "Complete the previous Bhishi cycle decision before starting this cycle", 409);
+  }
   if (!canStartImmediately && cycle.scheduledStart > now()) throw new AppError("INVALID_STATE", "Cycle cannot start before its scheduled time", 409);
   const group = await ensureGroup(cycle.groupId, userId);
   const members = await listMembers(group._id, { membershipStatus: "ACTIVE" }, 0, group.memberLimit);
@@ -851,6 +908,11 @@ export const startBhicCycle = async (cycleId, userId, requestId) => {
     cycle.openingRemainingAmount ?? cycle.remainingAmount ?? cycle.carryForwardAmount ?? 0,
   );
 
+  // Published distribution amounts are recovered member-by-member in the
+  // next cycle. This must be loaded before participants are created.
+  const previousDistributionRecovery = previousCycle
+    ? await getDistributionRecovery(previousCycle._id)
+    : null;
   const hasRecoveryCollection = Boolean(previousDistributionRecovery);
   // Every newly started Bhishi still collects the regular contribution based
   // on the original Bhishi amount. A carried remaining amount is a separate
@@ -1053,6 +1115,16 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
   if (!["DISTRIBUTE_REMAINING", "START_NEXT_CYCLE"].includes(decision)) {
     throw new AppError("VALIDATION_ERROR", "decision must be DISTRIBUTE_REMAINING or START_NEXT_CYCLE", 400);
   }
+  const isIdempotentCompletedDecision = cycle.status === "COMPLETED" && cycle.completionDecision === decision;
+  if (!isIdempotentCompletedDecision && !["DISTRIBUTION_PENDING", "DISTRIBUTION_PUBLISHED"].includes(cycle.status)) {
+    throw new AppError("INVALID_STATE", "Completion decision is available only after winner selection", 409);
+  }
+  if (decision === "DISTRIBUTE_REMAINING" && cycle.status !== "DISTRIBUTION_PENDING" && !isIdempotentCompletedDecision) {
+    throw new AppError("INVALID_STATE", "Distribution must be pending before choosing DISTRIBUTE_REMAINING", 409);
+  }
+  if (decision === "START_NEXT_CYCLE" && cycle.status === "DISTRIBUTION_PENDING" && cycle.completionDecision === "DISTRIBUTE_REMAINING") {
+    throw new AppError("INVALID_STATE", "Publish the selected distribution before starting the next cycle", 409);
+  }
 
   // Idempotency: return existing result if already decided and completed
   if (cycle.status === "COMPLETED" && cycle.completionDecision === decision) {
@@ -1181,6 +1253,10 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
     const members = await listMembers(group._id, { membershipStatus: "ACTIVE" }, 0, group.memberLimit);
     if (members.length) await createOrUpdateCycleParticipants(nextCycle, members, group, hasPublishedDistribution ? memberDistributedAmounts : null);
   } else {
+    const preservedTotalCollected = nextCycle.status === "SCHEDULED"
+      ? 0
+      : roundRupees(nextCycle.totalCollected || 0);
+    const preservedTotalOutstanding = Math.max(nextExpectedTotal - preservedTotalCollected, 0);
     await updateCycle(nextCycle._id, {
       sourceAmount: nextExpectedTotal,
       baseTotalAmount: group.totalBhicAmount,
@@ -1191,9 +1267,9 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
       amountSource: hasPublishedDistribution ? "PREVIOUS_CYCLE_DISTRIBUTION_WITH_INTEREST" : "PREVIOUS_CYCLE_REMAINING_AMOUNT",
       previousCycleId: cycle._id,
       expectedTotal: nextExpectedTotal,
-      totalCollected: 0,
-      totalOutstanding: nextTotalOutstanding,
-      status: nextCycleStatus,
+      totalCollected: preservedTotalCollected,
+      totalOutstanding: preservedTotalOutstanding,
+      status: nextCycle.status === "SCHEDULED" ? nextCycleStatus : nextCycle.status,
     });
     nextCycle = await findCycle(nextCycle._id);
 
@@ -1237,6 +1313,9 @@ const formatDateTimeInTimezone = (date, timezone) => {
 export const createDistributionDraft = async (cycleId, userId, requestId) => {
   const cycle = await ensureCycle(cycleId, userId);
   if (cycle.status !== "DISTRIBUTION_PENDING") throw new AppError("INVALID_STATE", "Cycle must be in DISTRIBUTION_PENDING before creating distribution draft", 409);
+  if (cycle.completionDecision !== "DISTRIBUTE_REMAINING") {
+    throw new AppError("COMPLETION_DECISION_REQUIRED", "Choose DISTRIBUTE_REMAINING before opening the distribution flow", 409);
+  }
   const existing = await findDistribution(cycle._id);
   if (existing) return toPublic(await buildDistributionResponse(cycle, existing, await listDistributionItems(existing._id)));
   const group = await findGroupById(cycle.groupId);
@@ -1309,6 +1388,7 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
 
 export const updateDistributionInputs = async (cycleId, body, userId, requestId) => {
   const cycle = await ensureCycle(cycleId, userId);
+  if (cycle.completionDecision !== "DISTRIBUTE_REMAINING") throw new AppError("COMPLETION_DECISION_REQUIRED", "Choose DISTRIBUTE_REMAINING before editing distribution", 409);
   const distribution = await findDistribution(cycle._id);
   if (!distribution) throw new AppError("NOT_FOUND", "Distribution draft not found", 404);
   if (distribution.status !== "DRAFT") throw new AppError("INVALID_STATE", "Published distribution cannot be edited", 409);
@@ -1357,6 +1437,7 @@ export const updateDistributionInputs = async (cycleId, body, userId, requestId)
 export const validateDistribution = async (cycleId, userId) => {
   const result = await getDistribution(cycleId, userId);
   const cycle = await ensureCycle(cycleId, userId);
+  if (cycle.completionDecision !== "DISTRIBUTE_REMAINING") throw new AppError("COMPLETION_DECISION_REQUIRED", "Choose DISTRIBUTE_REMAINING before validating distribution", 409);
   const errors = [];
   if (result.items.length === 0) errors.push("Distribution has no valid items");
   if (result.sourceAmount !== roundRupees(cycle.remainingAmount || 0)) errors.push("Source amount must equal the current cycle remaining amount");
@@ -1368,6 +1449,9 @@ export const validateDistribution = async (cycleId, userId) => {
 export const publishDistribution = async (cycleId, userId, requestId) => {
   const cycle = await ensureCycle(cycleId, userId);
   if (cycle.status !== "DISTRIBUTION_PENDING") throw new AppError("INVALID_STATE", "Cycle must be in DISTRIBUTION_PENDING to publish distribution", 409);
+  if (cycle.completionDecision !== "DISTRIBUTE_REMAINING") {
+    throw new AppError("COMPLETION_DECISION_REQUIRED", "Choose DISTRIBUTE_REMAINING before publishing distribution", 409);
+  }
   const distribution = await findDistribution(cycle._id);
   if (!distribution) throw new AppError("NOT_FOUND", "Distribution draft not found", 404);
   if (distribution.status === "PUBLISHED") return toPublic(await buildDistributionResponse(cycle, distribution, await listDistributionItems(distribution._id)));
@@ -1413,6 +1497,7 @@ export const getGroupDashboard = async (groupId, userId) => {
     listCycles(group._id),
   ]);
   const currentCycle = cycles.find((cycle) => !["COMPLETED", "CANCELLED"].includes(cycle.status)) || cycles[cycles.length - 1];
+  const workflow = getWorkflowState(cycles);
   const nextCycle = currentCycle
     ? cycles.find((cycle) => cycle.bhicNumber > currentCycle.bhicNumber && !["COMPLETED", "CANCELLED"].includes(cycle.status)) || null
     : null;
@@ -1513,6 +1598,7 @@ export const getGroupDashboard = async (groupId, userId) => {
       scheduledStart: nextCycle.scheduledStart,
       nextScheduledDateTime: nextCycle.scheduledStart,
     } : null,
+    workflow,
     memberPreview,
     members: memberPreview,
     latestWinner,
