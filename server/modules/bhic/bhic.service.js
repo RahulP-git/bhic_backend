@@ -1125,6 +1125,9 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
   if (decision === "START_NEXT_CYCLE" && cycle.status === "DISTRIBUTION_PENDING" && cycle.completionDecision === "DISTRIBUTE_REMAINING") {
     throw new AppError("INVALID_STATE", "Publish the selected distribution before starting the next cycle", 409);
   }
+  if (decision === "START_NEXT_CYCLE" && cycle.status === "DISTRIBUTION_PUBLISHED") {
+    throw new AppError("INVALID_STATE", "The distribution branch has already been selected; the next cycle must wait for its scheduled date", 409);
+  }
 
   // Idempotency: return existing result if already decided and completed
   if (cycle.status === "COMPLETED" && cycle.completionDecision === decision) {
@@ -1150,7 +1153,7 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
         previousCycleId: nextCycle.previousCycleId || null,
         scheduledStart: nextCycle.scheduledStart,
         status: nextCycle.status,
-        canStartImmediately: true,
+        canStartImmediately: decision === "START_NEXT_CYCLE",
       } : null,
     });
   }
@@ -1454,7 +1457,9 @@ export const publishDistribution = async (cycleId, userId, requestId) => {
   }
   const distribution = await findDistribution(cycle._id);
   if (!distribution) throw new AppError("NOT_FOUND", "Distribution draft not found", 404);
-  if (distribution.status === "PUBLISHED") return toPublic(await buildDistributionResponse(cycle, distribution, await listDistributionItems(distribution._id)));
+  if (distribution.status === "PUBLISHED" && cycle.status === "COMPLETED") {
+    return toPublic(await buildDistributionResponse(cycle, distribution, await listDistributionItems(distribution._id)));
+  }
   const items = await listDistributionItems(distribution._id);
   if (items.length === 0) throw new AppError("INVALID_STATE", "Distribution has no items", 409);
   const winner = await findWinner(cycle._id);
@@ -1471,15 +1476,54 @@ export const publishDistribution = async (cycleId, userId, requestId) => {
   if (distribution.totalDistributedAmount !== distribution.sourceAmount) throw new AppError("VALIDATION_ERROR", "Total distributed amount must equal source amount", 409);
   if (roundRupees(distribution.sourceAmount) !== roundRupees(cycle.remainingAmount || 0)) throw new AppError("VALIDATION_ERROR", "Distribution source amount must equal the current cycle remaining amount", 409);
   const updated = await updateDistribution(cycle._id, { status: "PUBLISHED", publishedBy: userId, publishedAt: now() });
-  await updateCycle(cycle._id, { status: "DISTRIBUTION_PUBLISHED" });
+  // Publishing is the final step of the DISTRIBUTE_REMAINING branch. The
+  // current cycle may complete now, but the pre-generated next cycle must
+  // remain SCHEDULED until its configured date/time. It cannot be opened by
+  // the START_NEXT_CYCLE path afterwards.
+  await getDatabase().collection("group_members").updateOne(
+    { _id: winnerMemberId },
+    { $set: { allocationStatus: "ALLOCATED", updatedAt: now() }, $addToSet: { wonCycleIds: cycle._id } },
+  );
+  const completedAt = now();
+  await updateCycle(cycle._id, {
+    status: "COMPLETED",
+    completedAt,
+    completionDecision: "DISTRIBUTE_REMAINING",
+    completionDecisionAt: completedAt,
+  });
+  const group = await ensureGroup(cycle.groupId, userId);
+  const completedWinner = await findMember(winnerMemberId, cycle.groupId);
+  await notifyManagerAndQueueMemberWhatsApp({
+    managerUserId: userId,
+    groupId: cycle.groupId,
+    cycleId: cycle._id,
+    type: "CYCLE_COMPLETED",
+    title: "Bhishi completed",
+    body: `Bhishi ${cycle.bhicNumber} in ${group.name} has been completed`,
+    templateId: "cycle-completed",
+    dedupeKey: `CYCLE_COMPLETED:${cycle._id.toString()}`,
+    content: {
+      groupName: group.name,
+      bhishiNumber: cycle.bhicNumber,
+      winnerName: completedWinner?.fullName || null,
+      winnerAmount: winner.winnerPayoutAmount,
+      completedAt,
+    },
+    createdBy: userId,
+  });
+  await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "CYCLE_COMPLETED", entityType: "CYCLE", entityId: cycle._id, requestId, afterSummary: { decision: "DISTRIBUTE_REMAINING" } });
   await createNotification({ recipientUserId: userId, groupId: cycle.groupId, cycleId: cycle._id, type: "DISTRIBUTION_PUBLISHED", title: "Distribution published", body: `Distribution for BHIC ${cycle.bhicNumber} was published`, createdAt: now() });
   await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "DISTRIBUTION_PUBLISHED", entityType: "DISTRIBUTION", entityId: distribution._id, requestId });
-  return toPublic(await buildDistributionResponse(cycle, updated.value || updated, await listDistributionItems(distribution._id)));
+  const completedCycle = await findCycle(cycle._id);
+  return toPublic(await buildDistributionResponse(completedCycle, updated.value || updated, await listDistributionItems(distribution._id)));
 };
 
 export const completeBhicCycle = async (cycleId, userId, requestId) => {
   const cycle = await ensureCycle(cycleId, userId);
   if (cycle.status === "COMPLETED") return toPublic(cycle);
+  if (cycle.status === "DISTRIBUTION_PUBLISHED") {
+    throw new AppError("INVALID_STATE", "Publish the distribution again to finalize this cycle; the next cycle must wait for its scheduled date", 409);
+  }
   if (cycle.status !== "DISTRIBUTION_PUBLISHED") throw new AppError("INVALID_STATE", "Distribution must be published before completing the cycle", 409);
   // Keep the documented /complete API in sync with the next-cycle recovery flow.
   // The decision service performs the same completion atomically and prepares the
