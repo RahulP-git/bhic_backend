@@ -21,6 +21,7 @@ import {
   getGroup,
   getGroupDetails,
   getGroupCycles,
+  getBhicHistory,
   getGroupDashboard,
   getGroupMember,
   getGroupMembers,
@@ -64,7 +65,8 @@ bhicRouter.get("/groups/:groupId/members/:memberId", asyncHandler(async (req, re
 bhicRouter.patch("/groups/:groupId/members/:memberId", asyncHandler(async (req, res) => successResponse(res, await updateGroupMember(req.params.groupId, req.params.memberId, req.body, req.auth.user._id, req.requestId))));
 bhicRouter.post("/groups/:groupId/members/:memberId/remove", asyncHandler(async (req, res) => successResponse(res, await removeGroupMember(req.params.groupId, req.params.memberId, req.body?.reason, req.auth.user._id, req.requestId))));
 
-bhicRouter.get("/groups/:groupId/cycles", asyncHandler(async (req, res) => successResponse(res, await getGroupCycles(req.params.groupId, req.auth.user._id))));
+bhicRouter.get("/groups/:groupId/cycles", asyncHandler(async (req, res) => successResponse(res, await getGroupCycles(req.params.groupId, req.auth.user._id, req.query))));
+bhicRouter.get("/groups/:groupId/bhic-history", asyncHandler(async (req, res) => successResponse(res, await getBhicHistory(req.params.groupId, req.auth.user._id))));
 bhicRouter.post("/groups/:groupId/schedule/generate", asyncHandler(async (req, res) => successResponse(res, await generateGroupSchedule(req.params.groupId, req.auth.user._id, req.requestId))));
 bhicRouter.get("/cycles/:cycleId", asyncHandler(async (req, res) => successResponse(res, await getCycle(req.params.cycleId, req.auth.user._id))));
 bhicRouter.post("/cycles/:cycleId/start", asyncHandler(async (req, res) => successResponse(res, await startBhicCycle(req.params.cycleId, req.auth.user._id, req.requestId))));

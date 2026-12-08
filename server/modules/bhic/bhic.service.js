@@ -10,12 +10,12 @@ import { createGroup, findGroup, findGroupById, listGroups, updateGroup } from "
 import { createCycles, findCycle, listCycles, updateCycle } from "../../models/cycles.model.js";
 import { createParticipants, findParticipant, listParticipants, updateParticipant } from "../../models/cycle-participants.model.js";
 import { correctCollection, findCollection, listCollections } from "../../models/cash-collections.model.js";
-import { correctWinner, createWinner, findWinner, hasMemberWon, listWinners } from "../../models/winners.model.js";
+import { correctWinner, createWinner, findWinner, hasMemberWon, listWinners, updateWinner } from "../../models/winners.model.js";
 import { createDistribution, createDistributionItems, findDistribution, listDistributionItems, updateDistribution } from "../../models/distributions.model.js";
 import { writeAuditLog } from "../../models/audit-logs.model.js";
 import { findUserById } from "../../models/users.model.js";
 import { notifyManagerAndQueueMemberWhatsApp } from "../notifications/notification.service.js";
-import { collectionNumber, isCollectionComplete, normalizeParticipantCollection, summarizeParticipantCollections } from "./collection-state.js";
+import { collectionNumber, getExcludedWinnerIds, isCollectionComplete, normalizeParticipantCollection, sortCompletedCycleHistory, summarizeParticipantCollections } from "./collection-state.js";
 
 const now = () => new Date();
 const dateOnlyInTimezone = (date, timezone = "Asia/Kolkata") => new Date(date).toLocaleDateString("en-CA", { timeZone: timezone });
@@ -464,12 +464,16 @@ export const createHistoricalCycleEntry = async (groupId, body, userId, requestI
     _id: winnerId,
     cycleId: cycleId || null,
     groupId: group._id,
+    bhicNumber: bhishiNumber,
     memberId: winnerMemberId,
+    winnerMemberId,
+    winnerName: winnerMember.fullName,
     winnerBidAmount: remainingAmount,
     winnerPayoutAmount: receivedAmount,
     remainingAmount,
     selectedBy: userId,
     selectedAt: eventDateTime,
+    completedAt,
     status: "SELECTED",
     historicalEntry: true,
     createdAt: now(),
@@ -776,7 +780,47 @@ export const removeGroupMember = async (groupId, memberId, reason, userId, reque
   return toPublic(updated.value || updated);
 };
 
-export const getGroupCycles = async (groupId, userId) => { const group = await ensureGroup(groupId, userId); return toPublic(await listCycles(group._id)); };
+const buildCompletedCycleHistory = async (group, cycles) => {
+  const history = await Promise.all(sortCompletedCycleHistory(cycles)
+    .map(async (cycle) => {
+      const [winner, distribution] = await Promise.all([
+        findWinner(cycle._id),
+        findDistribution(cycle._id),
+      ]);
+      const winnerMemberId = winner?.memberId || winner?.winnerMemberId || cycle.winnerMemberId || null;
+      const winnerMember = winnerMemberId ? await findMember(winnerMemberId, group._id) : null;
+      return {
+        cycleId: cycle._id,
+        groupId: group._id,
+        bhicNumber: cycle.bhicNumber,
+        status: cycle.status,
+        scheduledStart: cycle.scheduledStart,
+        completedAt: cycle.completedAt || winner?.completedAt || null,
+        winnerMemberId,
+        winnerName: winnerMember?.fullName || winner?.winnerName || null,
+        winnerBidAmount: cycle.winnerBidAmount ?? winner?.winnerBidAmount ?? null,
+        winnerPayoutAmount: cycle.winnerPayoutAmount ?? winner?.winnerPayoutAmount ?? null,
+        sourceAmount: distribution?.sourceAmount ?? cycle.sourceAmount ?? cycle.remainingAmount ?? 0,
+        totalDistributedAmount: distribution?.totalDistributedAmount ?? 0,
+        totalInterestAmount: distribution?.totalInterestAmount ?? 0,
+        totalPayableAmount: distribution?.totalPayableAmount ?? 0,
+        distributionStatus: distribution?.status || "NOT_CREATED",
+      };
+    }));
+  return history.sort((a, b) => (a.bhicNumber || 0) - (b.bhicNumber || 0));
+};
+
+export const getGroupCycles = async (groupId, userId, query = {}) => {
+  const group = await ensureGroup(groupId, userId);
+  const cycles = await listCycles(group._id);
+  if (String(query.status || "").toUpperCase() === "COMPLETED") return toPublic(await buildCompletedCycleHistory(group, cycles));
+  return toPublic(cycles);
+};
+
+export const getBhicHistory = async (groupId, userId) => {
+  const group = await ensureGroup(groupId, userId);
+  return toPublic(await buildCompletedCycleHistory(group, await listCycles(group._id)));
+};
 
 export const generateGroupSchedule = async (groupId, userId, requestId) => {
   const group = await ensureGroup(groupId, userId);
@@ -1230,7 +1274,8 @@ export const saveWinner = async (cycleId, body, userId, requestId) => {
   cycle = collectionState.cycle;
   if (cycle.status !== "READY_FOR_WINNER_SELECTION") throw new AppError("INVALID_STATE", "Winner can be selected only after collections are complete", 409);
   if (collectionState.totalOutstanding !== 0 || collectionState.pendingMemberCount !== 0) throw new AppError("COLLECTIONS_INCOMPLETE", "All member contributions must be collected before selecting a winner", 409);
-  if (await findWinner(cycle._id)) throw new AppError("WINNER_ALREADY_SELECTED", "Winner already selected for this cycle", 409);
+  const existingWinner = await findWinner(cycle._id);
+  if (existingWinner) return toPublic({ ...existingWinner, idempotent: true });
   const winnerMemberId = toObjectId(body.winnerMemberId, "winnerMemberId");
   const eligible = await eligibleWinners(cycleId, userId);
   if (!eligible.some((member) => member._id.toString() === winnerMemberId.toString())) throw new AppError("MEMBER_NOT_ELIGIBLE", "Selected member is not eligible", 400);
@@ -1249,7 +1294,7 @@ export const saveWinner = async (cycleId, body, userId, requestId) => {
   const currentCycleRemaining = openingRemainingAmount > 0
     ? roundRupees(openingRemainingAmount - winnerBidAmount)
     : winnerBidAmount;
-  const winner = { cycleId: cycle._id, groupId: cycle.groupId, memberId: winnerMemberId, baseTotalAmount, openingRemainingAmount, winnerBidAmount, winnerPayoutAmount, remainingAmount: currentCycleRemaining, selectedBy: userId, selectedAt: now(), note: optionalString(body.note, "note", { max: 1000 }), status: "SELECTED", createdAt: now() };
+  const winner = { cycleId: cycle._id, groupId: cycle.groupId, bhicNumber: cycle.bhicNumber, memberId: winnerMemberId, winnerMemberId, winnerName: eligible.find((member) => member._id.toString() === winnerMemberId.toString())?.fullName || null, baseTotalAmount, openingRemainingAmount, winnerBidAmount, winnerPayoutAmount, remainingAmount: currentCycleRemaining, selectedBy: userId, selectedAt: now(), completedAt: null, note: optionalString(body.note, "note", { max: 1000 }), status: "SELECTED", createdAt: now() };
   const result = await createWinner(winner);
   await updateCycle(cycle._id, { winnerId: result.insertedId, baseTotalAmount, openingRemainingAmount, winnerBidAmount, winnerPayoutAmount, remainingAmount: currentCycleRemaining, currentCycleRemainingAmount: currentCycleRemaining, status: "DISTRIBUTION_PENDING" });
   const winnerMember = eligible.find((member) => member._id.toString() === winnerMemberId.toString());
@@ -1374,6 +1419,7 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
     carryForwardAmount,
   });
   const completedWinner = await findMember(winner.memberId, cycle.groupId);
+  await updateWinner(cycle._id, { bhicNumber: cycle.bhicNumber, winnerMemberId: winner.memberId, winnerName: completedWinner?.fullName || winner.winnerName || null, completedAt: cycle.completedAt || now() });
   await notifyManagerAndQueueMemberWhatsApp({
     managerUserId: userId,
     groupId: cycle.groupId,
@@ -1493,6 +1539,20 @@ const formatDateTimeInTimezone = (date, timezone) => {
   return { distributionDate: dateStr, distributionTime: timeStr };
 };
 
+const getDistributionEligibility = async (cycle) => {
+  const [winners, participants] = await Promise.all([
+    listWinners(cycle.groupId),
+    listParticipants(cycle._id),
+  ]);
+  const excludedWinnerIds = getExcludedWinnerIds(winners);
+  const winnerMembers = await Promise.all(excludedWinnerIds.map((memberId) => findMember(toObjectId(memberId, "memberId"), cycle.groupId)));
+  const excludedWinnerNames = winnerMembers.map((member, index) => member?.fullName || winners.find((winner) => (winner.memberId || winner.winnerMemberId)?.toString() === excludedWinnerIds[index])?.winnerName || null);
+  const participantIds = new Set(participants.map((participant) => participant.memberId.toString()));
+  const members = await listMembers(cycle.groupId, { membershipStatus: "ACTIVE" }, 0, 1000);
+  const eligibleMembers = members.filter((member) => participantIds.has(member._id.toString()) && !excludedWinnerIds.includes(member._id.toString()));
+  return { eligibleMembers, excludedWinnerIds, excludedWinnerNames };
+};
+
 export const createDistributionDraft = async (cycleId, userId, requestId) => {
   const cycle = await ensureCycle(cycleId, userId);
   if (cycle.status !== "DISTRIBUTION_PENDING") throw new AppError("INVALID_STATE", "Cycle must be in DISTRIBUTION_PENDING before creating distribution draft", 409);
@@ -1505,8 +1565,23 @@ export const createDistributionDraft = async (cycleId, userId, requestId) => {
   const rate = Number(group.rules?.defaultInterestRate || 0);
   if (!Number.isFinite(rate) || rate < 0 || rate > 100) throw new AppError("VALIDATION_ERROR", "Interest rate must be between 0 and 100", 400);
   const sourceAmount = roundRupees(cycle.remainingAmount || 0);
+  const eligibility = await getDistributionEligibility(cycle);
   const distribution = { cycleId: cycle._id, groupId: cycle.groupId, sourceAmount, status: "DRAFT", ruleVersionId: group.activeRuleVersion, interestRate: rate, totalDistributedAmount: 0, totalInterestAmount: 0, totalPayableAmount: 0, undistributedAmount: sourceAmount, carryForwardAmount: sourceAmount, createdBy: userId, createdAt: now(), updatedAt: now() };
   const result = await createDistribution(distribution);
+  if (eligibility.eligibleMembers.length) {
+    await createDistributionItems(eligibility.eligibleMembers.map((member) => ({
+      distributionId: result.insertedId,
+      cycleId: cycle._id,
+      memberId: member._id,
+      amount: 0,
+      interestRate: rate,
+      interestAmount: 0,
+      totalAmount: 0,
+      status: "DRAFT",
+      createdAt: now(),
+      updatedAt: now(),
+    })));
+  }
   await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "DISTRIBUTION_DRAFT_CREATED", entityType: "DISTRIBUTION", entityId: result.insertedId, requestId });
   return toPublic(await buildDistributionResponse(cycle, { ...distribution, _id: result.insertedId }, []));
 };
@@ -1521,9 +1596,13 @@ export const getDistribution = async (cycleId, userId) => {
 const buildDistributionResponse = async (cycle, distribution, items) => {
   const winner = await findWinner(cycle._id);
   const winnerMemberId = winner ? winner.memberId : null;
+  const winnerMember = winnerMemberId ? await findMember(winnerMemberId, cycle.groupId) : null;
+  const eligibility = await getDistributionEligibility(cycle);
+  const eligibleIds = new Set(eligibility.eligibleMembers.map((member) => member._id.toString()));
   const dateTime = formatDateTimeInTimezone(distribution.createdAt, cycle.timezone || "Asia/Kolkata");
   const transformedItems = [];
   for (const item of items) {
+    if (!eligibleIds.has(item.memberId.toString())) continue;
     const memberObjectId = toObjectId(item.memberId, "memberId");
     const member = await findMember(memberObjectId, cycle.groupId);
     const amount = distributionItemBaseAmount(item);
@@ -1533,10 +1612,13 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
       memberId: item.memberId,
       memberName: member ? member.fullName : null,
       amount,
+      baseAmount: amount,
       interestRate: item.interestRate || 0,
       interestAmount,
       totalAmount,
+      finalAmount: totalAmount,
       status: item.status || "PENDING",
+      ledgerEntryId: item.ledgerEntryId || null,
       isWinner: winner && item.memberId.toString() === winner.memberId.toString(),
     });
   }
@@ -1551,8 +1633,10 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
     cycleId: cycle._id,
     cycleNumber: cycle.bhicNumber,
     groupId: cycle.groupId,
+    bhicNumber: cycle.bhicNumber,
     status: distribution.status,
     winnerMemberId,
+    winnerName: winnerMember?.fullName || winner?.winnerName || null,
     winnerBidAmount: cycle.winnerBidAmount,
     winnerPayoutAmount: cycle.winnerPayoutAmount,
     sourceAmount: distribution.sourceAmount,
@@ -1561,6 +1645,8 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
     distributionTime: dateTime.distributionTime,
     timezone: cycle.timezone || "Asia/Kolkata",
     items: transformedItems,
+    excludedWinnerIds: eligibility.excludedWinnerIds,
+    excludedWinnerNames: eligibility.excludedWinnerNames,
     totalDistributedAmount,
     totalInterestAmount,
     totalPayableAmount,
@@ -1582,8 +1668,8 @@ export const updateDistributionInputs = async (cycleId, body, userId, requestId)
   }
   const interestRate = body.interestRate === undefined ? distribution.interestRate : Number(body.interestRate);
   if (!Number.isFinite(interestRate) || interestRate < 0 || interestRate > 100) throw new AppError("VALIDATION_ERROR", "interestRate must be between 0 and 100", 400);
-  const winner = await findWinner(cycle._id);
-  const winnerMemberId = winner ? winner.memberId : null;
+  const eligibility = await getDistributionEligibility(cycle);
+  const excludedWinnerIds = new Set(eligibility.excludedWinnerIds);
   const participants = await listParticipants(cycle._id);
   const validMemberIds = new Set(participants.map((p) => p.memberId.toString()));
   const items = Array.isArray(body.items) ? body.items : [];
@@ -1595,7 +1681,7 @@ export const updateDistributionInputs = async (cycleId, body, userId, requestId)
     const memberObjectId = toObjectId(item.memberId, "memberId");
     const amount = moneyToRupees(item.amount, `items[${item.memberId}].amount`);
     if (amount < 0) throw new AppError("VALIDATION_ERROR", `Amount for member ${item.memberId} must be >= 0`, 400);
-    if (winnerMemberId && item.memberId.toString() === winnerMemberId.toString()) throw new AppError("VALIDATION_ERROR", `Winner member ${item.memberId} cannot be in distribution items`, 409);
+    if (excludedWinnerIds.has(item.memberId.toString())) throw new AppError("DISTRIBUTION_MEMBER_EXCLUDED", `Previous winner ${item.memberId} cannot be in distribution items`, 409);
     if (!validMemberIds.has(item.memberId.toString())) throw new AppError("VALIDATION_ERROR", `Member ${item.memberId} is not a participant of this cycle`, 409);
     const member = await findMember(memberObjectId, cycle.groupId);
     if (!member || member.membershipStatus !== "ACTIVE") throw new AppError("VALIDATION_ERROR", `Member ${item.memberId} is not active`, 409);
@@ -1644,11 +1730,13 @@ export const publishDistribution = async (cycleId, userId, requestId) => {
   if (items.length === 0) throw new AppError("INVALID_STATE", "Distribution has no items", 409);
   const winner = await findWinner(cycle._id);
   const winnerMemberId = winner ? winner.memberId : null;
+  const eligibility = await getDistributionEligibility(cycle);
+  const excludedWinnerIds = new Set(eligibility.excludedWinnerIds);
   const participants = await listParticipants(cycle._id);
   const validMemberIds = new Set(participants.map((p) => p.memberId.toString()));
   for (const item of items) {
     const memberObjectId = toObjectId(item.memberId, "memberId");
-    if (winnerMemberId && item.memberId.toString() === winnerMemberId.toString()) throw new AppError("VALIDATION_ERROR", "Winner is included in distribution items", 409);
+    if (excludedWinnerIds.has(item.memberId.toString())) throw new AppError("DISTRIBUTION_MEMBER_EXCLUDED", "A previous cycle winner is included in distribution items", 409);
     if (!validMemberIds.has(item.memberId.toString())) throw new AppError("VALIDATION_ERROR", `Member ${item.memberId} is not a participant of this cycle`, 409);
     const member = await findMember(memberObjectId, cycle.groupId);
     if (!member || member.membershipStatus !== "ACTIVE") throw new AppError("VALIDATION_ERROR", `Member ${item.memberId} is not active`, 409);
@@ -1673,6 +1761,7 @@ export const publishDistribution = async (cycleId, userId, requestId) => {
   });
   const group = await ensureGroup(cycle.groupId, userId);
   const completedWinner = await findMember(winnerMemberId, cycle.groupId);
+  await updateWinner(cycle._id, { bhicNumber: cycle.bhicNumber, winnerMemberId, winnerName: completedWinner?.fullName || winner.winnerName || null, completedAt });
   await notifyManagerAndQueueMemberWhatsApp({
     managerUserId: userId,
     groupId: cycle.groupId,

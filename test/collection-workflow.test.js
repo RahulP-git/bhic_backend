@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   duplicateCollectionKey,
+  getExcludedWinnerIds,
   isCollectionComplete,
+  sortCompletedCycleHistory,
   summarizeParticipantCollections,
 } from "../server/modules/bhic/collection-state.js";
 
@@ -70,4 +72,21 @@ test("winner selection is blocked until all collections are complete", () => {
   const summary = summarizeParticipantCollections([participant("m1", 25000), participant("m2", 0)]);
   assert.equal(isCollectionComplete(summary), false);
   assert.notEqual(summary.totalOutstanding, 0);
+});
+
+test("cycle 3 distribution excludes winners from cycles 1 and 2", () => {
+  const excluded = getExcludedWinnerIds([
+    { cycleId: "c1", memberId: "member-a" },
+    { cycleId: "c2", winnerMemberId: "member-b" },
+  ]);
+  assert.deepEqual(excluded.sort(), ["member-a", "member-b"]);
+});
+
+test("completed history returns every completed cycle in number order", () => {
+  const history = sortCompletedCycleHistory([
+    { bhicNumber: 3, status: "SCHEDULED" },
+    { bhicNumber: 2, status: "COMPLETED", winnerName: "Member B" },
+    { bhicNumber: 1, status: "COMPLETED", winnerName: "Member A" },
+  ]);
+  assert.deepEqual(history.map((cycle) => [cycle.bhicNumber, cycle.winnerName]), [[1, "Member A"], [2, "Member B"]]);
 });

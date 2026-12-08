@@ -57,3 +57,11 @@ export const duplicateCollectionKey = ({ cycleId, memberId, collectionPhase, amo
   idempotencyKey
     ? `${cycleId}:${memberId}:${collectionPhase}:${idempotencyKey}`
     : `${cycleId}:${memberId}:${collectionPhase}:${amount}`;
+
+export const getExcludedWinnerIds = (winners) => [...new Set(
+  winners.map((winner) => (winner.memberId || winner.winnerMemberId)?.toString()).filter(Boolean),
+)];
+
+export const sortCompletedCycleHistory = (cycles) => [...cycles]
+  .filter((cycle) => cycle.status === "COMPLETED")
+  .sort((a, b) => (a.bhicNumber || 0) - (b.bhicNumber || 0));
