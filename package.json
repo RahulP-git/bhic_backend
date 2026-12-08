@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "server": "node server.js",
+    "test": "node test/collection-workflow.test.js",
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview"

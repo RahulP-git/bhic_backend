@@ -70,10 +70,15 @@ bhicRouter.get("/cycles/:cycleId", asyncHandler(async (req, res) => successRespo
 bhicRouter.post("/cycles/:cycleId/start", asyncHandler(async (req, res) => successResponse(res, await startBhicCycle(req.params.cycleId, req.auth.user._id, req.requestId))));
 bhicRouter.get("/cycles/:cycleId/participants", asyncHandler(async (req, res) => successResponse(res, await getParticipants(req.params.cycleId, req.auth.user._id))));
 
-bhicRouter.post("/cycles/:cycleId/collections", asyncHandler(async (req, res) => successResponse(res, await recordCashCollection(req.params.cycleId, req.body, req.auth.user._id, req.requestId), 201)));
+bhicRouter.post("/cycles/:cycleId/collections", asyncHandler(async (req, res) => {
+  const result = await recordCashCollection(req.params.cycleId, req.body, req.auth.user._id, req.requestId);
+  successResponse(res, result, result.duplicate ? 200 : 201);
+}));
 bhicRouter.get("/cycles/:cycleId/collections", asyncHandler(async (req, res) => successResponse(res, await getCollections(req.params.cycleId, req.auth.user._id))));
 bhicRouter.post("/cycles/:cycleId/collections/:collectionId/correct", asyncHandler(async (req, res) => successResponse(res, await correctCashCollection(req.params.cycleId, req.params.collectionId, req.body?.reason, req.auth.user._id, req.requestId))));
 bhicRouter.get("/cycles/:cycleId/collections/summary", asyncHandler(async (req, res) => successResponse(res, await getCollectionSummary(req.params.cycleId, req.auth.user._id))));
+// Backward-compatible singular alias used by older Flutter builds.
+bhicRouter.get("/cycles/:cycleId/collection-summary", asyncHandler(async (req, res) => successResponse(res, await getCollectionSummary(req.params.cycleId, req.auth.user._id))));
 
 bhicRouter.get("/cycles/:cycleId/winner/eligible-members", asyncHandler(async (req, res) => successResponse(res, await eligibleWinners(req.params.cycleId, req.auth.user._id))));
 bhicRouter.post("/cycles/:cycleId/winner", asyncHandler(async (req, res) => successResponse(res, await saveWinner(req.params.cycleId, req.body, req.auth.user._id, req.requestId), 201)));
