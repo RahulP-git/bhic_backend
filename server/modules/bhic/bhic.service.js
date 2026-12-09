@@ -954,16 +954,19 @@ export const startBhicCycle = async (cycleId, userId, requestId) => {
     groupId: cycle.groupId,
     bhicNumber: cycle.bhicNumber - 1,
   });
-  const canStartImmediately = Boolean(
+  const previousCycleCompleted = Boolean(
     previousCycle
     && previousCycle.status === "COMPLETED"
+  );
+  const canStartImmediately = Boolean(
+    previousCycleCompleted
     && ["START_NEXT_CYCLE", "HISTORICAL_ENTRY"].includes(previousCycle.completionDecision),
   );
 
   // A scheduled date is not a completion decision.  This guard prevents a
   // pre-generated schedule from bypassing the previous cycle's workflow when
   // the manager closes or skips the app.
-  if (cycle.bhicNumber > 1 && !canStartImmediately) {
+  if (cycle.bhicNumber > 1 && !previousCycleCompleted) {
     throw new AppError("PREVIOUS_CYCLE_INCOMPLETE", "Complete the previous Bhishi cycle decision before starting this cycle", 409);
   }
   if (!canStartImmediately && cycle.scheduledStart > now()) throw new AppError("INVALID_STATE", "Cycle cannot start before its scheduled time", 409);
@@ -1480,7 +1483,7 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
     nextCycle = await findCycle(insertedId);
 
     const members = await listMembers(group._id, { membershipStatus: "ACTIVE" }, 0, group.memberLimit);
-    if (members.length) await createOrUpdateCycleParticipants(nextCycle, members, group, hasPublishedDistribution ? memberDistributedAmounts : null);
+    if (members.length) await createOrUpdateCycleParticipants(nextCycle, members, group, hasPublishedDistribution ? memberDistributedAmounts : new Map());
   } else {
     const preservedTotalCollected = nextCycle.status === "SCHEDULED"
       ? 0
@@ -1503,7 +1506,7 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
     nextCycle = await findCycle(nextCycle._id);
 
     const members = await listMembers(group._id, { membershipStatus: "ACTIVE" }, 0, group.memberLimit);
-    if (members.length) await createOrUpdateCycleParticipants(nextCycle, members, group, hasPublishedDistribution ? memberDistributedAmounts : null);
+    if (members.length) await createOrUpdateCycleParticipants(nextCycle, members, group, hasPublishedDistribution ? memberDistributedAmounts : new Map());
   }
 
   await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "NEXT_CYCLE_CREATED", entityType: "CYCLE", entityId: nextCycle._id, requestId, afterSummary: { cycleNumber: nextCycleNumber, skipContributionCollection, expectedTotal: nextExpectedTotal } });
