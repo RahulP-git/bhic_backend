@@ -1179,6 +1179,41 @@ Confirmed UI decisions:
 11. Notifications, WhatsApp jobs, and reports
 ```
 
+## Restart-safe collection/distribution flow
+
+The app must resume from the backend after every launch. Do not restore member
+payment state from checkbox state, an in-memory list, or the last open screen.
+
+For the active cycle, call these APIs in this order:
+
+```text
+GET /api/v1/groups/{groupId}/dashboard
+GET /api/v1/cycles/{cycleId}
+GET /api/v1/cycles/{cycleId}/participants
+GET /api/v1/cycles/{cycleId}/collection-summary
+```
+
+Use `workflow.pendingAction` / `workflow.pendingCycle` from the dashboard as
+the resume decision. For collection screens use each participant's
+`regularOutstanding`, `distributionOutstanding`, `nextCollectionPhase`, and
+`collectionStatus`. The server response is authoritative.
+
+For BHIC No.03, `DISTRIBUTION_RECOVERY` is an additional collection phase for
+the previous distribution amount. It does not replace the regular contribution.
+The distribution screen must not open while `collectionSummary.collectionStatus`
+is `PENDING`, `totalOutstanding > 0`, or the cycle status is not
+`READY_FOR_WINNER_SELECTION`/`DISTRIBUTION_PENDING` as appropriate.
+
+When recording a payment, send a stable `idempotencyKey` generated once per
+user tap/retry and send the server-provided `nextCollectionPhase`. After a
+successful response, refetch participants and summary; never increment totals
+locally. On HTTP 409, show the backend message and refetch because another
+request or another device may have changed the cycle.
+
+The backend now reconciles the participant read model from posted
+`cash_collections` on every read, so an app close/restart or stale denormalized
+participant total cannot make a completed collection appear unpaid.
+
 ## Definition of frontend-backend integration complete
 
 Integration is complete when:

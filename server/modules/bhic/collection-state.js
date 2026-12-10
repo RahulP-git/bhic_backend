@@ -11,15 +11,26 @@ export const normalizeParticipantCollection = (participant) => {
       : participant.collectedAmount,
   );
   const expectedContribution = collectionNumber(participant.expectedContribution);
+  const regularContributionAmount = collectionNumber(participant.regularContributionAmount ?? expectedContribution);
+  const distributionRecoveryAmount = collectionNumber(participant.distributionRecoveryAmount ?? 0);
+  const regularOutstanding = collectionNumber(Math.max(regularContributionAmount - regularCollectedAmount, 0));
+  const distributionOutstanding = collectionNumber(Math.max(distributionRecoveryAmount - distributionCollectedAmount, 0));
   const outstandingAmount = collectionNumber(Math.max(expectedContribution - collectedAmount, 0));
   const collectionStatus = outstandingAmount === 0 ? "PAID" : collectedAmount > 0 ? "PARTIAL" : "UNPAID";
   return {
     ...participant,
     expectedContribution,
+    regularContributionAmount,
+    distributionRecoveryAmount,
     regularCollectedAmount,
     distributionCollectedAmount,
     collectedAmount,
     outstandingAmount,
+    regularOutstanding,
+    distributionOutstanding,
+    nextCollectionPhase: regularOutstanding > 0
+      ? "REGULAR_CONTRIBUTION"
+      : distributionOutstanding > 0 ? "DISTRIBUTION_RECOVERY" : null,
     collectionStatus,
     distributionStatus: participant.distributionRecoveryAmount > 0
       ? (distributionCollectedAmount >= participant.distributionRecoveryAmount ? "PAID" : "PENDING")

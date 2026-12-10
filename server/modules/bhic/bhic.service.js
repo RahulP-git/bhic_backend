@@ -1045,11 +1045,40 @@ export const startBhicCycle = async (cycleId, userId, requestId) => {
 
 const reconcileCollectionState = async (cycle, session) => {
   const database = getDatabase();
-  const rawParticipants = await database.collection("cycle_participants").find(
+  const [rawParticipants, postedCollections] = await Promise.all([
+    database.collection("cycle_participants").find(
     { cycleId: cycle._id },
     session ? { session } : undefined,
-  ).toArray();
-  const summary = summarizeParticipantCollections(rawParticipants, cycle.expectedTotal);
+    ).toArray(),
+    database.collection("cash_collections").find(
+      { cycleId: cycle._id, status: "POSTED" },
+      session ? { session } : undefined,
+    ).toArray(),
+  ]);
+
+  // cash_collections is the source of truth. Participant totals are a
+  // denormalized read model and may be stale after a retry, correction, or
+  // process/app restart. Rebuild only members that have ledger entries so
+  // legacy cycles that predate the ledger are not erased.
+  const ledgerTotals = new Map();
+  for (const item of postedCollections) {
+    const key = item.memberId.toString();
+    const totals = ledgerTotals.get(key) || { regular: 0, recovery: 0 };
+    if (item.collectionPhase === "DISTRIBUTION_RECOVERY") totals.recovery += Number(item.amount) || 0;
+    else totals.regular += Number(item.amount) || 0;
+    ledgerTotals.set(key, totals);
+  }
+  const participantsFromLedger = rawParticipants.map((participant) => {
+    const totals = ledgerTotals.get(participant.memberId.toString());
+    if (!totals) return participant;
+    return {
+      ...participant,
+      regularCollectedAmount: collectionNumber(totals.regular),
+      distributionCollectedAmount: collectionNumber(totals.recovery),
+      collectedAmount: collectionNumber(totals.regular + totals.recovery),
+    };
+  });
+  const summary = summarizeParticipantCollections(participantsFromLedger, cycle.expectedTotal);
   for (const participant of summary.participants) {
     await database.collection("cycle_participants").updateOne(
       { _id: participant._id },
@@ -1229,6 +1258,9 @@ export const getCollectionSummary = async (cycleId, userId) => {
   const cycle = await ensureCycle(cycleId, userId);
   await ensureActiveCycleParticipants(cycle, userId);
   const state = await reconcileCollectionState(cycle);
+  const nextAction = state.totalOutstanding === 0
+    ? "SELECT_WINNER"
+    : "COLLECT_CONTRIBUTIONS";
   return toPublic({
     expectedTotal: state.expectedTotal,
     totalCollected: state.totalCollected,
@@ -1241,6 +1273,11 @@ export const getCollectionSummary = async (cycleId, userId) => {
     partialMemberCount: state.partialMemberCount,
     unpaidMemberCount: state.unpaidMemberCount,
     collectionStatus: state.totalOutstanding === 0 ? "COMPLETE" : "PENDING",
+    nextAction,
+    // Explicit phase totals prevent the Flutter UI from inferring state from
+    // the previous screen or from local checkbox state after an app restart.
+    regularOutstandingTotal: state.participants.reduce((sum, item) => sum + item.regularOutstanding, 0),
+    distributionRecoveryOutstandingTotal: state.participants.reduce((sum, item) => sum + item.distributionOutstanding, 0),
   });
 };
 
