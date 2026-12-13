@@ -195,8 +195,6 @@ Request:
 
 ```json
 {
-  "managerName": "Rahul Kumar",
-  "fullName": "Rahul Kumar",
   "mobileNumber": "+919876543210",
   "deviceId": "android-device-id"
 }
@@ -204,8 +202,6 @@ Request:
 
 Validation:
 
-- `managerName`: required string, 2–100 characters.
-- `fullName`: accepted as an alias for `managerName`.
 - `mobileNumber`: required international number, such as `+919876543210`.
 - `deviceId`: optional string, maximum 255 characters.
 
@@ -904,7 +900,7 @@ Implement the Flutter screens in this order:
 1. Splash: call `/app/bootstrap`.
 2. Check locally stored access and refresh tokens.
 3. If a stored session is valid, call `/users/me`; navigate to Home when `onboardingCompleted` is true, otherwise resume `nextStep`.
-4. First-time flow: collect full name and mobile number, then call `/auth/login/request-otp`.
+4. First-time flow: collect mobile number and call `/auth/login/request-otp`. Collect the manager name later through profile/onboarding.
 5. Verify mobile OTP with `/auth/login/verify-otp` and securely store both tokens.
 6. Collect email and call `/auth/email/request-otp`.
 7. Verify email with `/auth/email/verify-otp`.
@@ -931,7 +927,6 @@ POST http://localhost:5000/api/v1/auth/login/request-otp
 
 ```json
 {
-  "managerName": "Rahul Kumar",
   "mobileNumber": "+919876543210",
   "deviceId": "postman-dev"
 }

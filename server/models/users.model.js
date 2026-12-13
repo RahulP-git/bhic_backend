@@ -6,7 +6,7 @@ export const findUserByMobile = (mobileNumber) => collection().findOne({ mobileN
 export const findUserByEmail = (email) => collection().findOne({ email });
 export const findUserById = (userId) => collection().findOne({ _id: userId });
 
-export const createUser = async ({ managerName, mobileNumber }) => {
+export const createUser = async ({ managerName = null, mobileNumber }) => {
   const now = new Date();
   const user = {
     managerName,
@@ -23,11 +23,11 @@ export const createUser = async ({ managerName, mobileNumber }) => {
   return { ...user, _id: result.insertedId };
 };
 
-export const updateUserAfterLogin = async (userId, managerName) => {
+export const updateUserAfterLogin = async (userId) => {
   const now = new Date();
   await collection().updateOne(
     { _id: userId },
-    { $set: { managerName, mobileVerifiedAt: now, lastLoginAt: now, updatedAt: now } },
+    { $set: { mobileVerifiedAt: now, lastLoginAt: now, updatedAt: now } },
   );
   return collection().findOne({ _id: userId });
 };

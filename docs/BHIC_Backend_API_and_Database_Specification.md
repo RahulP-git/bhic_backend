@@ -188,7 +188,7 @@ Endpoint: `POST /api/v1/auth/login/request-otp`
 
 Purpose:
 
-- Receive the Manager name and mobile number.
+- Receive the Manager mobile number.
 - Create a short-lived OTP challenge.
 - Send the OTP through the configured provider.
 
@@ -196,7 +196,6 @@ Required fields:
 
 | Field | Type | Rules |
 |---|---|---|
-| managerName | text | Required, trimmed, minimum and maximum length configured by backend. |
 | mobileNumber | text | Required, normalized to international format. |
 | deviceId | text | Recommended for session tracking. |
 
@@ -205,7 +204,7 @@ Backend behavior:
 - Normalize the mobile number.
 - Rate-limit requests per mobile number, IP, and device.
 - Store only a hashed OTP.
-- Store the submitted Manager name with the challenge.
+- Do not require or store a Manager name in the mobile OTP challenge.
 - Do not reveal whether a user already exists.
 - Set challenge expiry.
 
@@ -224,12 +223,12 @@ Required fields:
 Backend behavior:
 
 - Validate challenge, expiry, attempt count, and OTP hash.
-- Create or update the Manager profile using the name captured during login.
+- Create or update the Manager profile using the verified mobile number. The Manager name is collected through the separate profile/onboarding API.
 - Issue access and refresh tokens.
 - Record the login audit event.
 - Return Manager profile and session metadata.
 
-The Manager name submitted at login is the authoritative profile name unless later changed through Settings.
+The mobile login API does not collect a Manager name. Profile/onboarding APIs are authoritative for the Manager name.
 
 ### Refresh session
 

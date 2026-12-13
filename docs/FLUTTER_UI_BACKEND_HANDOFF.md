@@ -167,7 +167,6 @@ Expected request:
 
 ```json
 {
-  "managerName": "Manager name",
   "mobileNumber": "+919876543210",
   "deviceId": "optional-device-id"
 }
@@ -248,6 +247,18 @@ POST /api/v1/auth/login/email/verify-otp
 ```
 
 After either mobile or email verification succeeds, store both returned tokens and navigate to `/dashboard`. On app launch, if the stored session is invalid or absent, navigate to `/login`. On logout, call the logout API, clear both tokens locally, and navigate to `/login`.
+
+The access token is intentionally short-lived (default 15 minutes). This must
+not log the user out. Flutter must keep the refresh token in
+`flutter_secure_storage`, refresh automatically on `401 AUTH_EXPIRED`, replace
+both tokens, and retry the original request once. Clear tokens only after the
+refresh request itself fails or the user explicitly logs out.
+
+On the second app launch, read the stored tokens before showing login. Call
+`GET /api/v1/users/me`; if the access token is expired, call
+`POST /api/v1/auth/refresh`, save the returned pair, retry `/users/me`, then
+load the user's dashboard. Route to login only when no refresh token exists or
+refresh returns `401`.
 
 ### Session APIs required by Flutter
 

@@ -91,9 +91,9 @@ If it is not sent, the backend creates one and returns it in the response header
   "success": false,
   "error": {
     "code": "VALIDATION_ERROR",
-    "message": "managerName must contain between 2 and 100 characters",
+    "message": "mobileNumber must use international format, for example +919876543210",
     "details": {
-      "field": "managerName"
+      "field": "mobileNumber"
     }
   },
   "requestId": "a-request-id"
@@ -169,7 +169,6 @@ Body:
 
 ```json
 {
-  "managerName": "Rahul Kumar",
   "mobileNumber": "+919876543210",
   "deviceId": "android-device-id"
 }
@@ -200,7 +199,6 @@ HTTP status: `201 Created`
 
 | Field | Required | Rules |
 |---|---:|---|
-| `managerName` | Yes | String, trimmed, 2–100 characters. |
 | `mobileNumber` | Yes | International format, for example `+919876543210`. Spaces, brackets, and hyphens are normalized. |
 | `deviceId` | No | String, 1–255 characters when present. |
 
@@ -320,12 +318,15 @@ Body:
 
 The backend rotates both tokens. Replace the stored access and refresh tokens together.
 
+`refreshTokenExpiresAt` is also returned. The refresh token is long-lived and
+is renewed on every successful refresh.
+
 ### Refresh behavior
 
 1. If an API request returns `401 AUTH_EXPIRED`, call refresh once.
 2. Store the new token pair.
 3. Retry the original request once.
-4. If refresh fails, clear local tokens and navigate to login.
+4. If refresh fails, clear local tokens and navigate to login. An expired access token alone must never clear the session.
 5. Do not retry indefinitely.
 
 ## 10. Logout
@@ -514,19 +515,19 @@ Splash screen
     v
 Check locally stored tokens
     |
-    | access token exists
+    | refresh token exists
     v
 GET /users/me
     |
     | success ----------------------> Home screen
     |
-    | AUTH_EXPIRED
+    | AUTH_EXPIRED (access token only)
     v
 POST /auth/refresh
     |
     | success ----------------------> Retry /users/me
     |
-    | failure ----------------------> Login screen
+    | failure (refresh invalid/expired) -> Login screen
 
 Login screen
     |
@@ -602,7 +603,6 @@ POST http://localhost:5000/api/v1/auth/login/request-otp
 
 ```json
 {
-  "managerName": "Rahul Kumar",
   "mobileNumber": "+919876543210",
   "deviceId": "postman-dev"
 }

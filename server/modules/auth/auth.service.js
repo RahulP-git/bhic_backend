@@ -29,10 +29,10 @@ const log = (message, meta = {}) => {
   console.log(`[AUTH] ${message} ${JSON.stringify(meta)}`);
 };
 
-const getUserForLogin = async (managerName, mobileNumber) => {
+const getUserForLogin = async (mobileNumber) => {
   const existingUser = await findUserByMobile(mobileNumber);
   if (existingUser) return existingUser;
-  return createUser({ managerName, mobileNumber });
+  return createUser({ mobileNumber });
 };
 
 const profileState = async (user) => {
@@ -84,14 +84,13 @@ const createAuthenticatedSession = async (user, deviceId, requestId, action = "M
     refreshToken,
     expiresIn: Math.floor(env.accessTokenTtlMs / 1000),
     expiresAt: new Date(now.getTime() + env.accessTokenTtlMs).toISOString(),
+    refreshTokenExpiresAt: new Date(now.getTime() + env.refreshTokenTtlMs).toISOString(),
     user: await publicUser(user),
   };
 };
 
-export const requestOtp = async ({ managerName, fullName, mobileNumber, deviceId, requestId }) => {
+export const requestOtp = async ({ mobileNumber, deviceId, requestId }) => {
   const normalizedMobile = normalizeMobileNumber(mobileNumber);
-  const existingUser = await findUserByMobile(normalizedMobile);
-  const normalizedName = requireString(managerName ?? fullName ?? existingUser?.managerName, "fullName", { min: 2, max: 100 });
   const normalizedDeviceId = deviceId
     ? requireString(deviceId, "deviceId", { min: 1, max: 255 })
     : undefined;
@@ -103,7 +102,6 @@ export const requestOtp = async ({ managerName, fullName, mobileNumber, deviceId
   await createChallenge({
     challengeId,
     mobileNumber: normalizedMobile,
-    managerName: normalizedName,
     otpHash: createOtpHash(otp),
     attemptCount: 0,
     deviceId: normalizedDeviceId,
@@ -145,8 +143,8 @@ export const verifyOtp = async ({ challengeId, otp, deviceId, requestId }) => {
     throw new AppError("AUTH_REQUIRED", "OTP is invalid", 401);
   }
 
-  const user = await getUserForLogin(challenge.managerName, challenge.mobileNumber);
-  const updatedUser = await updateUserAfterLogin(user._id, challenge.managerName);
+  const user = await getUserForLogin(challenge.mobileNumber);
+  const updatedUser = await updateUserAfterLogin(user._id);
   const now = new Date();
   await updateChallenge(normalizedChallengeId, { consumedAt: now, verifiedAt: now });
 
@@ -273,6 +271,7 @@ export const refreshSession = async (refreshToken, requestId) => {
     refreshToken: nextRefreshToken,
     expiresIn: Math.floor(env.accessTokenTtlMs / 1000),
     expiresAt: new Date(now.getTime() + env.accessTokenTtlMs).toISOString(),
+    refreshTokenExpiresAt: new Date(now.getTime() + env.refreshTokenTtlMs).toISOString(),
     user: await publicUser(await findUserById(session.userId)),
     requestId,
   };
