@@ -273,7 +273,7 @@ Response data:
 }
 ```
 
-After mobile OTP verification, the backend returns a session so the authenticated email and address onboarding steps can continue. `nextStep` is one of `EMAIL`, `EMAIL_OTP`, `ADDRESS`, or `HOME`.
+After mobile OTP verification, the backend returns a session so onboarding can continue. The required order is `EMAIL`, `EMAIL_OTP`, `FULL_NAME`, `ADDRESS`, then `HOME`.
 
 ### POST `/auth/email/request-otp`
 
@@ -905,7 +905,7 @@ Implement the Flutter screens in this order:
 6. Collect email and call `/auth/email/request-otp`.
 7. Verify email with `/auth/email/verify-otp`.
 8. Collect address and call `PATCH /users/me`.
-9. Navigate to Home after `onboardingCompleted` becomes true.
+9. Navigate to Home after `FULL_NAME` and `ADDRESS` are completed and `onboardingCompleted` becomes true.
 10. Load the Home dashboard from `/groups/{groupId}/dashboard`; it includes group details and the ordered member list.
 11. Create and list groups, add remaining members, and display scheduled cycles.
 12. Record cash collections, select the winner, settle, publish distribution, and complete the cycle.

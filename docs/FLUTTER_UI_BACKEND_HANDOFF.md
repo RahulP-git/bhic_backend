@@ -246,7 +246,11 @@ POST /api/v1/auth/login/email/verify-otp
 }
 ```
 
-After either mobile or email verification succeeds, store both returned tokens and navigate to `/dashboard`. On app launch, if the stored session is invalid or absent, navigate to `/login`. On logout, call the logout API, clear both tokens locally, and navigate to `/login`.
+After mobile or email verification succeeds, store both returned tokens and
+resume onboarding from `user.nextStep`. Navigate to `/dashboard` only after
+the full name and address steps are complete. On app launch, if the stored
+session is invalid or absent, navigate to `/login`. On logout, call the logout
+API, clear both tokens locally, and navigate to `/login`.
 
 The access token is intentionally short-lived (default 15 minutes). This must
 not log the user out. Flutter must keep the refresh token in

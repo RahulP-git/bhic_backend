@@ -540,8 +540,21 @@ OTP screen
 Store accessToken + refreshToken
     |
     v
-Home screen
+Email screen → Email OTP screen
+    |
+    | PATCH /users/me { fullName }
+    v
+Full name complete → Address screen
+    |
+    | PATCH /users/me { address }
+    v
+Dashboard
 ```
+
+The complete onboarding order is: Language → Mobile number → Mobile OTP →
+Email → Email OTP → Full name → Address → Dashboard. The backend returns
+`nextStep` as `EMAIL`, `EMAIL_OTP`, `FULL_NAME`, `ADDRESS`, or `HOME`; Flutter
+must resume the returned step after app restart.
 
 ## 15. Secure token storage
 

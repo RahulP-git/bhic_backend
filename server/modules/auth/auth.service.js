@@ -38,12 +38,19 @@ const getUserForLogin = async (mobileNumber) => {
 const profileState = async (user) => {
   const groupCount = await countGroups(user._id, {});
   const emailVerified = Boolean(user.email && user.emailVerifiedAt);
+  const nameCompleted = Boolean(user.managerName && user.managerName.trim());
   const addressCompleted = Boolean(user.address);
-  const onboardingCompleted = emailVerified && addressCompleted;
+  const onboardingCompleted = emailVerified && nameCompleted && addressCompleted;
   return {
     onboardingCompleted,
     hasGroups: groupCount > 0,
-    nextStep: !user.email ? "EMAIL" : !user.emailVerifiedAt ? "EMAIL_OTP" : !addressCompleted ? "ADDRESS" : "HOME",
+    nextStep: !user.email
+      ? "EMAIL"
+      : !user.emailVerifiedAt
+        ? "EMAIL_OTP"
+        : !nameCompleted
+          ? "FULL_NAME"
+          : !addressCompleted ? "ADDRESS" : "HOME",
   };
 };
 
