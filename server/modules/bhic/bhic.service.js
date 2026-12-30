@@ -16,6 +16,7 @@ import { writeAuditLog } from "../../models/audit-logs.model.js";
 import { findUserById } from "../../models/users.model.js";
 import { notifyManagerAndQueueMemberWhatsApp } from "../notifications/notification.service.js";
 import { collectionNumber, getExcludedWinnerIds, isCollectionComplete, normalizeParticipantCollection, sortCompletedCycleHistory, summarizeParticipantCollections } from "./collection-state.js";
+import { calculateDistributionAmounts } from "./distribution-calculations.js";
 
 const now = () => new Date();
 const dateOnlyInTimezone = (date, timezone = "Asia/Kolkata") => new Date(date).toLocaleDateString("en-CA", { timeZone: timezone });
@@ -1606,7 +1607,9 @@ export const createDistributionDraft = async (cycleId, userId, requestId) => {
   if (!Number.isFinite(rate) || rate < 0 || rate > 100) throw new AppError("VALIDATION_ERROR", "Interest rate must be between 0 and 100", 400);
   const sourceAmount = roundRupees(cycle.remainingAmount || 0);
   const eligibility = await getDistributionEligibility(cycle);
-  const distribution = { cycleId: cycle._id, groupId: cycle.groupId, sourceAmount, status: "DRAFT", ruleVersionId: group.activeRuleVersion, interestRate: rate, totalDistributedAmount: 0, totalInterestAmount: 0, totalPayableAmount: 0, undistributedAmount: sourceAmount, carryForwardAmount: sourceAmount, createdBy: userId, createdAt: now(), updatedAt: now() };
+  const createdAt = now();
+  const dateTime = formatDateTimeInTimezone(createdAt, cycle.timezone || group.timezone || "Asia/Kolkata");
+  const distribution = { cycleId: cycle._id, groupId: cycle.groupId, sourceAmount, status: "DRAFT", ruleVersionId: group.activeRuleVersion, interestRate: rate, totalDistributedAmount: 0, totalInterestAmount: 0, totalPayableAmount: 0, undistributedAmount: sourceAmount, carryForwardAmount: sourceAmount, distributionDate: dateTime.distributionDate, distributionTime: dateTime.distributionTime, timezone: cycle.timezone || group.timezone || "Asia/Kolkata", createdBy: userId, createdAt, updatedAt: createdAt };
   const result = await createDistribution(distribution);
   if (eligibility.eligibleMembers.length) {
     await createDistributionItems(eligibility.eligibleMembers.map((member) => ({
@@ -1614,16 +1617,18 @@ export const createDistributionDraft = async (cycleId, userId, requestId) => {
       cycleId: cycle._id,
       memberId: member._id,
       amount: 0,
+      baseAmount: 0,
       interestRate: rate,
       interestAmount: 0,
       totalAmount: 0,
+      finalAmount: 0,
       status: "DRAFT",
       createdAt: now(),
       updatedAt: now(),
     })));
   }
   await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "DISTRIBUTION_DRAFT_CREATED", entityType: "DISTRIBUTION", entityId: result.insertedId, requestId });
-  return toPublic(await buildDistributionResponse(cycle, { ...distribution, _id: result.insertedId }, []));
+  return toPublic(await buildDistributionResponse(cycle, { ...distribution, _id: result.insertedId }, await listDistributionItems(result.insertedId)));
 };
 
 export const getDistribution = async (cycleId, userId) => {
@@ -1649,6 +1654,7 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
     const interestAmount = Number(item.interestAmount ?? 0);
     const totalAmount = distributionItemPayableAmount(item) || amount + interestAmount;
     transformedItems.push({
+      id: item._id,
       memberId: item.memberId,
       memberName: member ? member.fullName : null,
       amount,
@@ -1659,7 +1665,7 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
       finalAmount: totalAmount,
       status: item.status || "PENDING",
       ledgerEntryId: item.ledgerEntryId || null,
-      isWinner: winner && item.memberId.toString() === winner.memberId.toString(),
+      isWinner: Boolean(winner && item.memberId.toString() === winner.memberId.toString()),
     });
   }
   const totalDistributedAmount = distribution.totalDistributedAmount !== undefined
@@ -1670,6 +1676,7 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
   const undistributedAmount = distribution.undistributedAmount !== undefined ? distribution.undistributedAmount : distribution.sourceAmount - totalDistributedAmount;
   const carryForwardAmount = distribution.carryForwardAmount !== undefined ? distribution.carryForwardAmount : undistributedAmount;
   return {
+    id: distribution._id,
     cycleId: cycle._id,
     cycleNumber: cycle.bhicNumber,
     groupId: cycle.groupId,
@@ -1692,6 +1699,9 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
     totalPayableAmount,
     undistributedAmount,
     carryForwardAmount,
+    createdAt: distribution.createdAt || distribution.publishedAt || now(),
+    updatedAt: distribution.updatedAt || distribution.createdAt || distribution.publishedAt || now(),
+    publishedAt: distribution.publishedAt || null,
   };
 };
 
@@ -1713,25 +1723,34 @@ export const updateDistributionInputs = async (cycleId, body, userId, requestId)
   const participants = await listParticipants(cycle._id);
   const validMemberIds = new Set(participants.map((p) => p.memberId.toString()));
   const items = Array.isArray(body.items) ? body.items : [];
+  const seenMemberIds = new Set();
+  const expectedMemberIds = new Set(eligibility.eligibleMembers.map((member) => member._id.toString()));
+  const fieldErrors = [];
   let totalDistributedAmount = 0;
   let totalInterestAmount = 0;
   const itemInputs = [];
   for (const item of items) {
     if (!item.memberId) throw new AppError("VALIDATION_ERROR", "memberId is required for each item", 400);
     const memberObjectId = toObjectId(item.memberId, "memberId");
-    const amount = moneyToRupees(item.amount, `items[${item.memberId}].amount`);
+    const memberKey = memberObjectId.toString();
+    if (seenMemberIds.has(memberKey)) fieldErrors.push({ field: `items[${item.memberId}].memberId`, code: "DUPLICATE_MEMBER", message: "Member IDs must be unique" });
+    seenMemberIds.add(memberKey);
+    const rawAmount = item.baseAmount === undefined ? item.amount : item.baseAmount;
+    const amount = moneyToRupees(rawAmount, `items[${item.memberId}].baseAmount`);
     if (amount < 0) throw new AppError("VALIDATION_ERROR", `Amount for member ${item.memberId} must be >= 0`, 400);
     if (excludedWinnerIds.has(item.memberId.toString())) throw new AppError("DISTRIBUTION_MEMBER_EXCLUDED", `Previous winner ${item.memberId} cannot be in distribution items`, 409);
-    if (!validMemberIds.has(item.memberId.toString())) throw new AppError("VALIDATION_ERROR", `Member ${item.memberId} is not a participant of this cycle`, 409);
+    if (!validMemberIds.has(memberKey)) throw new AppError("VALIDATION_ERROR", `Member ${item.memberId} is not a participant of this cycle`, 409);
     const member = await findMember(memberObjectId, cycle.groupId);
     if (!member || member.membershipStatus !== "ACTIVE") throw new AppError("VALIDATION_ERROR", `Member ${item.memberId} is not active`, 409);
-    const interestAmount = roundRupees((amount * interestRate) / 100);
-    const totalAmount = amount + interestAmount;
-    itemInputs.push({ memberId: item.memberId, amount, interestRate, interestAmount, totalAmount, status: "DRAFT" });
+    const { interestAmount, finalAmount: totalAmount } = calculateDistributionAmounts(amount, interestRate);
+    itemInputs.push({ memberId: memberObjectId, amount, baseAmount: amount, interestRate, interestAmount, totalAmount, finalAmount: totalAmount, status: "DRAFT" });
     totalDistributedAmount += amount;
     totalInterestAmount += interestAmount;
   }
-  if (totalDistributedAmount !== sourceAmount) throw new AppError("VALIDATION_ERROR", `Total distributed amount must equal sourceAmount ${sourceAmount}`, 409);
+  const missingMemberIds = [...expectedMemberIds].filter((id) => !seenMemberIds.has(id));
+  if (missingMemberIds.length) fieldErrors.push({ field: "items", code: "INCOMPLETE_MEMBER_LIST", message: "Every eligible member must be included", memberIds: missingMemberIds });
+  if (totalDistributedAmount !== sourceAmount) fieldErrors.push({ field: "sourceAmount", code: "TOTAL_MISMATCH", message: `Total base amount must equal sourceAmount ${sourceAmount}` });
+  if (fieldErrors.length) throw new AppError("VALIDATION_ERROR", "Distribution input is invalid", 400, { fields: fieldErrors });
   const database = getDatabase();
   await database.collection("distribution_items").deleteMany({ distributionId: distribution._id });
   await createDistributionItems(itemInputs.map((item) => ({ ...item, distributionId: distribution._id, cycleId: cycle._id, createdAt: now(), updatedAt: now() })));
@@ -1748,96 +1767,78 @@ export const validateDistribution = async (cycleId, userId) => {
   const cycle = await ensureCycle(cycleId, userId);
   if (cycle.completionDecision !== "DISTRIBUTE_REMAINING") throw new AppError("COMPLETION_DECISION_REQUIRED", "Choose DISTRIBUTE_REMAINING before validating distribution", 409);
   const errors = [];
-  if (result.items.length === 0) errors.push("Distribution has no valid items");
-  if (result.sourceAmount !== roundRupees(cycle.remainingAmount || 0)) errors.push("Source amount must equal the current cycle remaining amount");
-  if (result.totalDistributedAmount !== result.sourceAmount) errors.push("Total distributed amount must equal source amount");
+  const eligible = await getDistributionEligibility(cycle);
+  const eligibleIds = new Set(eligible.eligibleMembers.map((member) => member._id.toString()));
+  const itemIds = result.items.map((item) => item.memberId.toString());
+  if (result.items.length === 0) errors.push({ field: "items", code: "NO_ITEMS", message: "Distribution has no valid items" });
+  if (itemIds.length !== new Set(itemIds).size) errors.push({ field: "items", code: "DUPLICATE_MEMBER", message: "Member IDs must be unique" });
+  if (itemIds.some((id) => !eligibleIds.has(id)) || itemIds.length !== eligibleIds.size) errors.push({ field: "items", code: "INCOMPLETE_MEMBER_LIST", message: "All and only eligible members must be included" });
+  if (result.sourceAmount !== roundRupees(cycle.remainingAmount || 0)) errors.push({ field: "sourceAmount", code: "SOURCE_AMOUNT_MISMATCH", message: "Source amount must equal the current cycle remaining amount" });
+  if (result.totalDistributedAmount !== result.sourceAmount) errors.push({ field: "items", code: "TOTAL_MISMATCH", message: "Total base amount must equal source amount" });
   const valid = errors.length === 0;
-  return { valid, totalCalculatedAmount: roundRupees(result.totalDistributedAmount), sourceAmount: roundRupees(result.sourceAmount), errors };
+  return { valid, sourceAmount: roundRupees(result.sourceAmount), totalBaseAmount: roundRupees(result.totalDistributedAmount), totalInterestAmount: roundRupees(result.totalInterestAmount), totalFinalAmount: roundRupees(result.totalPayableAmount), errors };
 };
 
 export const publishDistribution = async (cycleId, userId, requestId) => {
   const cycle = await ensureCycle(cycleId, userId);
-  if (cycle.status !== "DISTRIBUTION_PENDING") throw new AppError("INVALID_STATE", "Cycle must be in DISTRIBUTION_PENDING to publish distribution", 409);
-  if (cycle.completionDecision !== "DISTRIBUTE_REMAINING") {
-    throw new AppError("COMPLETION_DECISION_REQUIRED", "Choose DISTRIBUTE_REMAINING before publishing distribution", 409);
-  }
   const distribution = await findDistribution(cycle._id);
   if (!distribution) throw new AppError("NOT_FOUND", "Distribution draft not found", 404);
-  if (distribution.status === "PUBLISHED" && cycle.status === "COMPLETED") {
-    return toPublic(await buildDistributionResponse(cycle, distribution, await listDistributionItems(distribution._id)));
-  }
-  const items = await listDistributionItems(distribution._id);
-  if (items.length === 0) throw new AppError("INVALID_STATE", "Distribution has no items", 409);
-  const winner = await findWinner(cycle._id);
-  const winnerMemberId = winner ? winner.memberId : null;
-  const eligibility = await getDistributionEligibility(cycle);
-  const excludedWinnerIds = new Set(eligibility.excludedWinnerIds);
-  const participants = await listParticipants(cycle._id);
-  const validMemberIds = new Set(participants.map((p) => p.memberId.toString()));
-  for (const item of items) {
-    const memberObjectId = toObjectId(item.memberId, "memberId");
-    if (excludedWinnerIds.has(item.memberId.toString())) throw new AppError("DISTRIBUTION_MEMBER_EXCLUDED", "A previous cycle winner is included in distribution items", 409);
-    if (!validMemberIds.has(item.memberId.toString())) throw new AppError("VALIDATION_ERROR", `Member ${item.memberId} is not a participant of this cycle`, 409);
-    const member = await findMember(memberObjectId, cycle.groupId);
-    if (!member || member.membershipStatus !== "ACTIVE") throw new AppError("VALIDATION_ERROR", `Member ${item.memberId} is not active`, 409);
-  }
-  if (distribution.totalDistributedAmount !== distribution.sourceAmount) throw new AppError("VALIDATION_ERROR", "Total distributed amount must equal source amount", 409);
-  if (roundRupees(distribution.sourceAmount) !== roundRupees(cycle.remainingAmount || 0)) throw new AppError("VALIDATION_ERROR", "Distribution source amount must equal the current cycle remaining amount", 409);
-  const updated = await updateDistribution(cycle._id, { status: "PUBLISHED", publishedBy: userId, publishedAt: now() });
-  // Publishing is the final step of the DISTRIBUTE_REMAINING branch. The
-  // current cycle may complete now, but the pre-generated next cycle must
-  // remain SCHEDULED until its configured date/time. It cannot be opened by
-  // the START_NEXT_CYCLE path afterwards.
-  await getDatabase().collection("group_members").updateOne(
-    { _id: winnerMemberId },
-    { $set: { allocationStatus: "ALLOCATED", updatedAt: now() }, $addToSet: { wonCycleIds: cycle._id } },
-  );
-  const completedAt = now();
-  await updateCycle(cycle._id, {
-    status: "COMPLETED",
-    completedAt,
-    completionDecision: "DISTRIBUTE_REMAINING",
-    completionDecisionAt: completedAt,
+  if (distribution.status === "PUBLISHED") return toPublic(await buildDistributionResponse(cycle, distribution, await listDistributionItems(distribution._id)));
+  if (cycle.status !== "DISTRIBUTION_PENDING") throw new AppError("INVALID_STATE", "Cycle must be in DISTRIBUTION_PENDING to publish distribution", 409);
+  if (cycle.completionDecision !== "DISTRIBUTE_REMAINING") throw new AppError("COMPLETION_DECISION_REQUIRED", "Choose DISTRIBUTE_REMAINING before publishing distribution", 409);
+
+  return withTransaction(async (session) => {
+    const database = getDatabase();
+    const lockedCycle = await database.collection("cycles").findOne({ _id: cycle._id }, { session });
+    const lockedDistribution = await database.collection("distributions").findOne({ _id: distribution._id }, { session });
+    if (lockedDistribution.status === "PUBLISHED") return toPublic(await buildDistributionResponse(lockedCycle, lockedDistribution, await listDistributionItems(lockedDistribution._id)));
+    const items = await database.collection("distribution_items").find({ distributionId: lockedDistribution._id }).sort({ memberId: 1 }).toArray();
+    const eligibility = await getDistributionEligibility(lockedCycle);
+    const eligibleIds = new Set(eligibility.eligibleMembers.map((member) => member._id.toString()));
+    const itemIds = items.map((item) => item.memberId.toString());
+    if (items.length !== eligibleIds.size || new Set(itemIds).size !== itemIds.length || itemIds.some((id) => !eligibleIds.has(id))) {
+      throw new AppError("VALIDATION_ERROR", "All and only eligible members must be included", 409, { fields: [{ field: "items", code: "INCOMPLETE_MEMBER_LIST" }] });
+    }
+    const totalBaseAmount = roundRupees(items.reduce((sum, item) => sum + distributionItemBaseAmount(item), 0));
+    if (totalBaseAmount !== roundRupees(lockedDistribution.sourceAmount) || totalBaseAmount !== roundRupees(lockedCycle.remainingAmount || 0)) throw new AppError("VALIDATION_ERROR", "Total base amount must equal source amount and cycle remaining amount", 409);
+    const publishedAt = now();
+    const ledger = database.collection("ledger_entries");
+    for (const item of items) {
+      const { interestAmount, finalAmount } = calculateDistributionAmounts(distributionItemBaseAmount(item), lockedDistribution.interestRate || 0);
+      const entry = await ledger.findOneAndUpdate(
+        { distributionItemId: item._id },
+        { $setOnInsert: { groupId: lockedDistribution.groupId, cycleId: lockedCycle._id, memberId: item.memberId, distributionId: lockedDistribution._id, distributionItemId: item._id, debitAmount: 0, creditAmount: finalAmount, type: "DISTRIBUTION", createdAt: publishedAt } },
+        { upsert: true, returnDocument: "after", session },
+      );
+      const ledgerEntry = entry.value || entry;
+      await database.collection("distribution_items").updateOne({ _id: item._id }, { $set: { interestRate: lockedDistribution.interestRate, interestAmount, finalAmount, totalAmount: finalAmount, status: "PUBLISHED", ledgerEntryId: ledgerEntry._id, updatedAt: publishedAt } }, { session });
+    }
+    const publishedDateTime = formatDateTimeInTimezone(publishedAt, lockedDistribution.timezone || lockedCycle.timezone || "Asia/Kolkata");
+    await database.collection("distributions").updateOne({ _id: lockedDistribution._id, status: "DRAFT" }, { $set: { status: "PUBLISHED", publishedBy: userId, publishedAt, distributionDate: publishedDateTime.distributionDate, distributionTime: publishedDateTime.distributionTime, updatedAt: publishedAt } }, { session });
+    await database.collection("cycles").updateOne({ _id: lockedCycle._id, status: "DISTRIBUTION_PENDING" }, { $set: { status: "DISTRIBUTION_PUBLISHED", updatedAt: publishedAt } }, { session });
+    const published = await database.collection("distributions").findOne({ _id: lockedDistribution._id }, { session });
+    const publishedItems = await database.collection("distribution_items").find({ distributionId: lockedDistribution._id }).toArray();
+    return toPublic(await buildDistributionResponse(lockedCycle, published, publishedItems));
+  }).then(async (publishedResult) => {
+    await createNotification({ recipientUserId: userId, groupId: cycle.groupId, cycleId: cycle._id, type: "DISTRIBUTION_PUBLISHED", title: "Distribution published", body: `Distribution for BHIC ${cycle.bhicNumber} was published`, createdAt: now() });
+    await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "DISTRIBUTION_PUBLISHED", entityType: "DISTRIBUTION", entityId: distribution._id, requestId });
+    return publishedResult;
   });
-  const group = await ensureGroup(cycle.groupId, userId);
-  const completedWinner = await findMember(winnerMemberId, cycle.groupId);
-  await updateWinner(cycle._id, { bhicNumber: cycle.bhicNumber, winnerMemberId, winnerName: completedWinner?.fullName || winner.winnerName || null, completedAt });
-  await notifyManagerAndQueueMemberWhatsApp({
-    managerUserId: userId,
-    groupId: cycle.groupId,
-    cycleId: cycle._id,
-    type: "CYCLE_COMPLETED",
-    title: "Bhishi completed",
-    body: `Bhishi ${cycle.bhicNumber} in ${group.name} has been completed`,
-    templateId: "cycle-completed",
-    dedupeKey: `CYCLE_COMPLETED:${cycle._id.toString()}`,
-    content: {
-      groupName: group.name,
-      bhishiNumber: cycle.bhicNumber,
-      winnerName: completedWinner?.fullName || null,
-      winnerAmount: winner.winnerPayoutAmount,
-      completedAt,
-    },
-    createdBy: userId,
-  });
-  await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "CYCLE_COMPLETED", entityType: "CYCLE", entityId: cycle._id, requestId, afterSummary: { decision: "DISTRIBUTE_REMAINING" } });
-  await createNotification({ recipientUserId: userId, groupId: cycle.groupId, cycleId: cycle._id, type: "DISTRIBUTION_PUBLISHED", title: "Distribution published", body: `Distribution for BHIC ${cycle.bhicNumber} was published`, createdAt: now() });
-  await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "DISTRIBUTION_PUBLISHED", entityType: "DISTRIBUTION", entityId: distribution._id, requestId });
-  const completedCycle = await findCycle(cycle._id);
-  return toPublic(await buildDistributionResponse(completedCycle, updated.value || updated, await listDistributionItems(distribution._id)));
 };
 
 export const completeBhicCycle = async (cycleId, userId, requestId) => {
   const cycle = await ensureCycle(cycleId, userId);
   if (cycle.status === "COMPLETED") return toPublic(cycle);
-  if (cycle.status === "DISTRIBUTION_PUBLISHED") {
-    throw new AppError("INVALID_STATE", "Publish the distribution again to finalize this cycle; the next cycle must wait for its scheduled date", 409);
-  }
   if (cycle.status !== "DISTRIBUTION_PUBLISHED") throw new AppError("INVALID_STATE", "Distribution must be published before completing the cycle", 409);
-  // Keep the documented /complete API in sync with the next-cycle recovery flow.
-  // The decision service performs the same completion atomically and prepares the
-  // next cycle with member-wise distribution recovery amounts when applicable.
-  await completionDecision(cycleId, { decision: "START_NEXT_CYCLE" }, userId, requestId);
+  const distribution = await findDistribution(cycle._id);
+  if (!distribution || distribution.status !== "PUBLISHED") throw new AppError("INVALID_STATE", "A published distribution is required", 409);
+  const missingLedger = await getDatabase().collection("distribution_items").countDocuments({ distributionId: distribution._id, $or: [{ ledgerEntryId: { $exists: false } }, { ledgerEntryId: null }] });
+  if (missingLedger) throw new AppError("INVALID_STATE", "All distribution ledger entries must exist before completion", 409);
+  const completedAt = now();
+  await withTransaction(async (session) => {
+    await getDatabase().collection("cycles").updateOne({ _id: cycle._id, status: "DISTRIBUTION_PUBLISHED" }, { $set: { status: "COMPLETED", completedAt, updatedAt: completedAt } }, { session });
+  });
+  await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "CYCLE_COMPLETED", entityType: "CYCLE", entityId: cycle._id, requestId });
   return toPublic(await findCycle(cycle._id));
 };
 

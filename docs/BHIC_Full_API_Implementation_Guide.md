@@ -805,6 +805,38 @@ On success:
 - Completion notification is created.
 - Audit record is created.
 
+### Distribution request/response contract
+
+`PATCH /cycles/{cycleId}/distribution` accepts `sourceAmount`, `interestRate`, and an `items` array containing every eligible member exactly once:
+
+```json
+{
+  "sourceAmount": 50000,
+  "interestRate": 2,
+  "items": [
+    { "memberId": "member-id-1", "baseAmount": 10000 },
+    { "memberId": "member-id-2", "baseAmount": 40000 }
+  ]
+}
+```
+
+The server recalculates `interestAmount = baseAmount × interestRate / 100` and `finalAmount = baseAmount + interestAmount`; client-supplied calculated fields are ignored. Missing members, duplicate IDs, inactive members, winners, negative amounts, and total mismatches return `VALIDATION_ERROR` with `error.details.fields` entries.
+
+`POST /cycles/{cycleId}/distribution/validate` returns:
+
+```json
+{
+  "valid": true,
+  "sourceAmount": 50000,
+  "totalBaseAmount": 50000,
+  "totalInterestAmount": 1000,
+  "totalFinalAmount": 51000,
+  "errors": []
+}
+```
+
+Distribution responses use camelCase and include `id`, `cycleId`, `distributionDate`, `distributionTime`, `timezone`, `createdAt`, `updatedAt`, and item `id`/`baseAmount`/`finalAmount`. Publishing is transactional and idempotent: it creates one ledger entry per item, sets the cycle to `DISTRIBUTION_PUBLISHED`, and a repeated publish returns the existing distribution. `/complete` then requires that published state and all item ledger references, and is also idempotent.
+
 ## 16. Notification API
 
 ### GET `/notifications`

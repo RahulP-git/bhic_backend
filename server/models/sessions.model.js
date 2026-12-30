@@ -42,10 +42,22 @@ export const revokeSession = (accessTokenHash) => collection().updateOne(
   { $set: { revokedAt: new Date() } },
 );
 
-export const ensureSessionIndexes = () => Promise.all([
-  collection().createIndex({ accessTokenHash: 1 }, { unique: true }),
-  collection().createIndex({ refreshTokenHash: 1 }),
-  collection().createIndex({ previousRefreshTokenHash: 1 }),
-  collection().createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
-  collection().createIndex({ userId: 1 }),
-]);
+export const ensureSessionIndexes = async () => {
+  // Older deployments incorrectly used the short-lived access-token expiry
+  // for the TTL index. That deleted the complete session document after 15
+  // minutes, making the long-lived refresh token unusable. Remove that index
+  // during startup before creating the refresh-token TTL index.
+  try {
+    await collection().dropIndex("expiresAt_1");
+  } catch (error) {
+    if (error?.codeName !== "IndexNotFound" && error?.code !== 27) throw error;
+  }
+
+  return Promise.all([
+    collection().createIndex({ accessTokenHash: 1 }, { unique: true }),
+    collection().createIndex({ refreshTokenHash: 1 }),
+    collection().createIndex({ previousRefreshTokenHash: 1 }),
+    collection().createIndex({ refreshExpiresAt: 1 }, { expireAfterSeconds: 0 }),
+    collection().createIndex({ userId: 1 }),
+  ]);
+};

@@ -10,4 +10,6 @@ export const listDistributionItems = (distributionId) => items().find({ distribu
 export const ensureDistributionIndexes = () => Promise.all([
   collection().createIndex({ cycleId: 1 }, { unique: true }),
   items().createIndex({ distributionId: 1, memberId: 1 }, { unique: true }),
+  items().createIndex({ cycleId: 1, memberId: 1 }),
+  items().createIndex({ ledgerEntryId: 1 }, { sparse: true }),
 ]);
