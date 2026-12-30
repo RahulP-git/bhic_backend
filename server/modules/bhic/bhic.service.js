@@ -788,6 +788,9 @@ const buildCompletedCycleHistory = async (group, cycles) => {
         findWinner(cycle._id),
         findDistribution(cycle._id),
       ]);
+      const distributionItems = distribution ? await listDistributionItems(distribution._id) : [];
+      const calculatedInterestAmount = roundRupees(distributionItems.reduce((sum, item) => sum + Number(item.interestAmount || 0), 0));
+      const calculatedPayableAmount = roundRupees(distributionItems.reduce((sum, item) => sum + distributionItemPayableAmount(item), 0));
       const winnerMemberId = winner?.memberId || winner?.winnerMemberId || cycle.winnerMemberId || null;
       const winnerMember = winnerMemberId ? await findMember(winnerMemberId, group._id) : null;
       return {
@@ -803,8 +806,8 @@ const buildCompletedCycleHistory = async (group, cycles) => {
         winnerPayoutAmount: cycle.winnerPayoutAmount ?? winner?.winnerPayoutAmount ?? null,
         sourceAmount: distribution?.sourceAmount ?? cycle.sourceAmount ?? cycle.remainingAmount ?? 0,
         totalDistributedAmount: distribution?.totalDistributedAmount ?? 0,
-        totalInterestAmount: distribution?.totalInterestAmount ?? 0,
-        totalPayableAmount: distribution?.totalPayableAmount ?? 0,
+        totalInterestAmount: calculatedInterestAmount,
+        totalPayableAmount: calculatedPayableAmount,
         distributionStatus: distribution?.status || "NOT_CREATED",
       };
     }));
@@ -1668,11 +1671,11 @@ const buildDistributionResponse = async (cycle, distribution, items) => {
       isWinner: Boolean(winner && item.memberId.toString() === winner.memberId.toString()),
     });
   }
-  const totalDistributedAmount = distribution.totalDistributedAmount !== undefined
-    ? distribution.totalDistributedAmount
-    : transformedItems.reduce((sum, item) => sum + item.amount, 0);
-  const totalInterestAmount = distribution.totalInterestAmount !== undefined ? distribution.totalInterestAmount : transformedItems.reduce((sum, item) => sum + item.interestAmount, 0);
-  const totalPayableAmount = distribution.totalPayableAmount !== undefined ? distribution.totalPayableAmount : transformedItems.reduce((sum, item) => sum + item.totalAmount, 0);
+  // Recalculate from persisted items so legacy distributions cannot expose
+  // stale zero totals after the item-level amounts were saved.
+  const totalDistributedAmount = roundRupees(transformedItems.reduce((sum, item) => sum + item.amount, 0));
+  const totalInterestAmount = roundRupees(transformedItems.reduce((sum, item) => sum + item.interestAmount, 0));
+  const totalPayableAmount = roundRupees(transformedItems.reduce((sum, item) => sum + item.totalAmount, 0));
   const undistributedAmount = distribution.undistributedAmount !== undefined ? distribution.undistributedAmount : distribution.sourceAmount - totalDistributedAmount;
   const carryForwardAmount = distribution.carryForwardAmount !== undefined ? distribution.carryForwardAmount : undistributedAmount;
   return {
@@ -1875,6 +1878,29 @@ export const getGroupDashboard = async (groupId, userId) => {
     ).toArray()
     : [];
   const winnerNames = new Map(winnerMembers.map((member) => [member._id.toString(), member.fullName]));
+  const lastCompletedCycle = [...cycles]
+    .filter((cycle) => cycle.status === "COMPLETED")
+    .sort((a, b) => (b.bhicNumber || 0) - (a.bhicNumber || 0))[0] || null;
+  const lastCompletedDistribution = lastCompletedCycle ? await findDistribution(lastCompletedCycle._id) : null;
+  const lastCompletedDistributionItems = lastCompletedDistribution
+    ? await listDistributionItems(lastCompletedDistribution._id)
+    : [];
+  const lastCompletedInterestAmount = roundRupees(lastCompletedDistributionItems.reduce(
+    (sum, item) => sum + Number(item.interestAmount || 0),
+    0,
+  ));
+  const lastCompletedRemainingAmount = roundRupees(
+    lastCompletedCycle?.remainingAmount
+      ?? lastCompletedCycle?.undistributedAmount
+      ?? lastCompletedDistribution?.sourceAmount
+      ?? 0,
+  );
+  // When the next Bhishi is only scheduled, the organizer home card should
+  // continue showing the last completed Bhishi's financial result instead of
+  // replacing it with the scheduled cycle's uninitialized zero balance.
+  const dashboardRemainingAmount = currentCycle?.status === "SCHEDULED" && lastCompletedCycle
+    ? lastCompletedRemainingAmount
+    : roundRupees(currentCycle?.remainingAmount ?? currentCycle?.openingRemainingAmount ?? 0);
   const cycleNumbers = new Map(cycles.map((cycle) => [cycle._id.toString(), cycle.bhicNumber]));
   const winnerByMember = new Map();
   for (const winner of winners) {
@@ -1935,7 +1961,11 @@ export const getGroupDashboard = async (groupId, userId) => {
     summary: {
       totalFund: group.totalBhicAmount,
       baseTotalFund: group.totalBhicAmount,
-      remainingAmount: roundRupees(currentCycle?.remainingAmount ?? currentCycle?.openingRemainingAmount ?? 0),
+      remainingAmount: dashboardRemainingAmount,
+      totalInterestAmount: lastCompletedInterestAmount,
+      lastCompletedCycleNumber: lastCompletedCycle?.bhicNumber || null,
+      lastCompletedRemainingAmount,
+      lastCompletedTotalInterestAmount: lastCompletedInterestAmount,
       totalCollected: collectionState?.totalCollected || 0,
       totalOutstanding: collectionState?.totalOutstanding || 0,
       totalMembers: memberCount,
