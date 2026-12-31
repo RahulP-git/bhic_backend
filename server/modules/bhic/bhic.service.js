@@ -851,6 +851,36 @@ const getDistributionRecovery = async (cycleId) => {
   return { memberAmounts, totalPayableAmount: roundRupees(totalPayableAmount) };
 };
 
+// The amount available for the organizer's next decision contains both the
+// current cycle balance and the previous cycle balance that was recovered
+// through distribution collections. Interest is part of that recovered
+// balance and must not be dropped from the decision amount.
+const getCycleRemainingSummary = async (cycle) => {
+  const database = getDatabase();
+  const previousCycle = cycle.previousCycleId
+    ? await database.collection("cycles").findOne({ _id: cycle.previousCycleId })
+    : await database.collection("cycles").findOne({ groupId: cycle.groupId, bhicNumber: (cycle.bhicNumber || 1) - 1 });
+  const previousDistribution = previousCycle ? await findDistribution(previousCycle._id) : null;
+  const previousItems = previousDistribution ? await listDistributionItems(previousDistribution._id) : [];
+  const calculatedInterest = previousItems.reduce((sum, item) => sum + Number(item.interestAmount || 0), 0);
+  const previousInterestAmount = roundRupees(calculatedInterest || previousDistribution?.totalInterestAmount || 0);
+  const lastRemainingAmount = roundRupees(
+    previousCycle?.remainingAmount
+      ?? previousCycle?.undistributedAmount
+      ?? previousDistribution?.sourceAmount
+      ?? 0,
+  );
+  const lastRemainingAmountWithInterest = roundRupees(lastRemainingAmount + previousInterestAmount);
+  const currentCycleRemainingAmount = roundRupees(cycle.remainingAmount ?? cycle.openingRemainingAmount ?? 0);
+  return {
+    currentCycleRemainingAmount,
+    lastRemainingAmount,
+    lastInterestAmount: previousInterestAmount,
+    lastRemainingAmountWithInterest,
+    totalRemainingAmount: roundRupees(currentCycleRemainingAmount + lastRemainingAmountWithInterest),
+  };
+};
+
 // The dashboard is also the resume point after an app restart.  Keep this
 // derived from persisted cycle state so the client never has to guess which
 // screen should be opened next.
@@ -1176,7 +1206,8 @@ export const getCycle = async (cycleId, userId) => {
   const cycle = await ensureCycle(cycleId, userId);
   await ensureActiveCycleParticipants(cycle, userId);
   const state = await reconcileCollectionState(cycle);
-  return toPublic({ ...state.cycle, collectionSummary: state });
+  const remainingSummary = await getCycleRemainingSummary(state.cycle);
+  return toPublic({ ...state.cycle, ...remainingSummary, collectionSummary: state });
 };
 
 export const getParticipants = async (cycleId, userId) => {
@@ -1338,9 +1369,10 @@ export const saveWinner = async (cycleId, body, userId, requestId) => {
   const currentCycleRemaining = openingRemainingAmount > 0
     ? roundRupees(openingRemainingAmount - winnerBidAmount)
     : winnerBidAmount;
-  const winner = { cycleId: cycle._id, groupId: cycle.groupId, bhicNumber: cycle.bhicNumber, memberId: winnerMemberId, winnerMemberId, winnerName: eligible.find((member) => member._id.toString() === winnerMemberId.toString())?.fullName || null, baseTotalAmount, openingRemainingAmount, winnerBidAmount, winnerPayoutAmount, remainingAmount: currentCycleRemaining, selectedBy: userId, selectedAt: now(), completedAt: null, note: optionalString(body.note, "note", { max: 1000 }), status: "SELECTED", createdAt: now() };
+  const remainingSummary = await getCycleRemainingSummary({ ...cycle, remainingAmount: currentCycleRemaining });
+  const winner = { cycleId: cycle._id, groupId: cycle.groupId, bhicNumber: cycle.bhicNumber, memberId: winnerMemberId, winnerMemberId, winnerName: eligible.find((member) => member._id.toString() === winnerMemberId.toString())?.fullName || null, baseTotalAmount, openingRemainingAmount, winnerBidAmount, winnerPayoutAmount, remainingAmount: currentCycleRemaining, ...remainingSummary, selectedBy: userId, selectedAt: now(), completedAt: null, note: optionalString(body.note, "note", { max: 1000 }), status: "SELECTED", createdAt: now() };
   const result = await createWinner(winner);
-  await updateCycle(cycle._id, { winnerId: result.insertedId, baseTotalAmount, openingRemainingAmount, winnerBidAmount, winnerPayoutAmount, remainingAmount: currentCycleRemaining, currentCycleRemainingAmount: currentCycleRemaining, status: "DISTRIBUTION_PENDING" });
+  await updateCycle(cycle._id, { winnerId: result.insertedId, baseTotalAmount, openingRemainingAmount, winnerBidAmount, winnerPayoutAmount, remainingAmount: currentCycleRemaining, ...remainingSummary, status: "DISTRIBUTION_PENDING" });
   const winnerMember = eligible.find((member) => member._id.toString() === winnerMemberId.toString());
   await notifyManagerAndQueueMemberWhatsApp({
     managerUserId: userId,
@@ -1380,6 +1412,7 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
   const cycle = await ensureCycle(cycleId, userId);
   const winner = await findWinner(cycle._id);
   if (!winner) throw new AppError("NOT_FOUND", "Winner not found for this cycle", 404);
+  const remainingSummary = await getCycleRemainingSummary(cycle);
   const decision = requireString(body.decision, "decision", { min: 3, max: 50 });
   if (!["DISTRIBUTE_REMAINING", "START_NEXT_CYCLE"].includes(decision)) {
     throw new AppError("VALIDATION_ERROR", "decision must be DISTRIBUTE_REMAINING or START_NEXT_CYCLE", 400);
@@ -1411,6 +1444,7 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
       winnerPayoutAmount: winner.winnerPayoutAmount,
       undistributedAmount: cycle.undistributedAmount || 0,
       carryForwardAmount: cycle.carryForwardAmount || 0,
+      ...remainingSummary,
       status: cycle.status,
       nextCycle: nextCycle ? {
         cycleId: nextCycle._id,
@@ -1428,7 +1462,7 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
   }
 
   if (decision === "DISTRIBUTE_REMAINING") {
-    await updateCycle(cycle._id, { completionDecision: "DISTRIBUTE_REMAINING", completionDecisionAt: now() });
+    await updateCycle(cycle._id, { ...remainingSummary, completionDecision: "DISTRIBUTE_REMAINING", completionDecisionAt: now() });
     await writeAuditLog({ actorType: "MANAGER", actorId: userId, action: "COMPLETION_DECISION", entityType: "CYCLE", entityId: cycle._id, requestId, afterSummary: { decision } });
     return toPublic({
       cycleId: cycle._id,
@@ -1436,8 +1470,9 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
       decision: "DISTRIBUTE_REMAINING",
       winnerBidAmount: winner.winnerBidAmount,
       winnerPayoutAmount: winner.winnerPayoutAmount,
-      undistributedAmount: 0,
-      carryForwardAmount: 0,
+      undistributedAmount: remainingSummary.totalRemainingAmount,
+      carryForwardAmount: remainingSummary.totalRemainingAmount,
+      ...remainingSummary,
       status: cycle.status,
       nextCycle: null,
     });
@@ -1449,18 +1484,16 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
     { $set: { allocationStatus: "ALLOCATED", updatedAt: now() }, $addToSet: { wonCycleIds: cycle._id } },
   );
   const group = await ensureGroup(cycle.groupId, userId);
-  const currentCycleRemaining = roundRupees(
-    cycle.remainingAmount ?? winner.remainingAmount ?? 0,
-  );
-  const carryForwardAmount = currentCycleRemaining;
-  const adjustedSourceAmount = currentCycleRemaining;
+  const carryForwardAmount = remainingSummary.totalRemainingAmount;
+  const adjustedSourceAmount = remainingSummary.totalRemainingAmount;
   await updateCycle(cycle._id, {
     status: "COMPLETED",
     completedAt: now(),
     completionDecision: "START_NEXT_CYCLE",
     completionDecisionAt: now(),
-    undistributedAmount: currentCycleRemaining,
+    undistributedAmount: remainingSummary.totalRemainingAmount,
     carryForwardAmount,
+    ...remainingSummary,
   });
   const completedWinner = await findMember(winner.memberId, cycle.groupId);
   await updateWinner(cycle._id, { bhicNumber: cycle.bhicNumber, winnerMemberId: winner.memberId, winnerName: completedWinner?.fullName || winner.winnerName || null, completedAt: cycle.completedAt || now() });
@@ -1558,8 +1591,9 @@ export const completionDecision = async (cycleId, body, userId, requestId) => {
     decision: "START_NEXT_CYCLE",
     winnerBidAmount: winner.winnerBidAmount,
     winnerPayoutAmount: winner.winnerPayoutAmount,
-    undistributedAmount: currentCycleRemaining,
+    undistributedAmount: remainingSummary.totalRemainingAmount,
     carryForwardAmount,
+    ...remainingSummary,
     status: "COMPLETED",
     nextCycle: {
       cycleId: nextCycle._id,
@@ -1608,7 +1642,8 @@ export const createDistributionDraft = async (cycleId, userId, requestId) => {
   const group = await findGroupById(cycle.groupId);
   const rate = Number(group.rules?.defaultInterestRate || 0);
   if (!Number.isFinite(rate) || rate < 0 || rate > 100) throw new AppError("VALIDATION_ERROR", "Interest rate must be between 0 and 100", 400);
-  const sourceAmount = roundRupees(cycle.remainingAmount || 0);
+  const remainingSummary = await getCycleRemainingSummary(cycle);
+  const sourceAmount = remainingSummary.totalRemainingAmount;
   const eligibility = await getDistributionEligibility(cycle);
   const createdAt = now();
   const dateTime = formatDateTimeInTimezone(createdAt, cycle.timezone || group.timezone || "Asia/Kolkata");
@@ -1715,7 +1750,9 @@ export const updateDistributionInputs = async (cycleId, body, userId, requestId)
   if (!distribution) throw new AppError("NOT_FOUND", "Distribution draft not found", 404);
   if (distribution.status !== "DRAFT") throw new AppError("INVALID_STATE", "Published distribution cannot be edited", 409);
   const sourceAmount = body.sourceAmount === undefined ? distribution.sourceAmount : moneyToRupees(body.sourceAmount, "sourceAmount");
-  const expectedSourceAmount = roundRupees(cycle.remainingAmount || 0);
+  const expectedSourceAmount = (cycle.totalRemainingAmount !== undefined
+    ? roundRupees(cycle.totalRemainingAmount)
+    : (await getCycleRemainingSummary(cycle)).totalRemainingAmount);
   if (sourceAmount !== expectedSourceAmount) {
     throw new AppError("VALIDATION_ERROR", `Source amount must equal the current cycle remaining amount ${expectedSourceAmount}`, 409);
   }
@@ -1776,7 +1813,10 @@ export const validateDistribution = async (cycleId, userId) => {
   if (result.items.length === 0) errors.push({ field: "items", code: "NO_ITEMS", message: "Distribution has no valid items" });
   if (itemIds.length !== new Set(itemIds).size) errors.push({ field: "items", code: "DUPLICATE_MEMBER", message: "Member IDs must be unique" });
   if (itemIds.some((id) => !eligibleIds.has(id)) || itemIds.length !== eligibleIds.size) errors.push({ field: "items", code: "INCOMPLETE_MEMBER_LIST", message: "All and only eligible members must be included" });
-  if (result.sourceAmount !== roundRupees(cycle.remainingAmount || 0)) errors.push({ field: "sourceAmount", code: "SOURCE_AMOUNT_MISMATCH", message: "Source amount must equal the current cycle remaining amount" });
+  const expectedSourceAmount = cycle.totalRemainingAmount !== undefined
+    ? roundRupees(cycle.totalRemainingAmount)
+    : (await getCycleRemainingSummary(cycle)).totalRemainingAmount;
+  if (result.sourceAmount !== expectedSourceAmount) errors.push({ field: "sourceAmount", code: "SOURCE_AMOUNT_MISMATCH", message: "Source amount must equal the total remaining amount" });
   if (result.totalDistributedAmount !== result.sourceAmount) errors.push({ field: "items", code: "TOTAL_MISMATCH", message: "Total base amount must equal source amount" });
   const valid = errors.length === 0;
   return { valid, sourceAmount: roundRupees(result.sourceAmount), totalBaseAmount: roundRupees(result.totalDistributedAmount), totalInterestAmount: roundRupees(result.totalInterestAmount), totalFinalAmount: roundRupees(result.totalPayableAmount), errors };
@@ -1803,7 +1843,8 @@ export const publishDistribution = async (cycleId, userId, requestId) => {
       throw new AppError("VALIDATION_ERROR", "All and only eligible members must be included", 409, { fields: [{ field: "items", code: "INCOMPLETE_MEMBER_LIST" }] });
     }
     const totalBaseAmount = roundRupees(items.reduce((sum, item) => sum + distributionItemBaseAmount(item), 0));
-    if (totalBaseAmount !== roundRupees(lockedDistribution.sourceAmount) || totalBaseAmount !== roundRupees(lockedCycle.remainingAmount || 0)) throw new AppError("VALIDATION_ERROR", "Total base amount must equal source amount and cycle remaining amount", 409);
+    const lockedRemainingSummary = await getCycleRemainingSummary(lockedCycle);
+    if (totalBaseAmount !== roundRupees(lockedDistribution.sourceAmount) || totalBaseAmount !== lockedRemainingSummary.totalRemainingAmount) throw new AppError("VALIDATION_ERROR", "Total base amount must equal the total remaining amount", 409);
     const publishedAt = now();
     const ledger = database.collection("ledger_entries");
     for (const item of items) {
@@ -1895,12 +1936,9 @@ export const getGroupDashboard = async (groupId, userId) => {
       ?? lastCompletedDistribution?.sourceAmount
       ?? 0,
   );
-  // When the next Bhishi is only scheduled, the organizer home card should
-  // continue showing the last completed Bhishi's financial result instead of
-  // replacing it with the scheduled cycle's uninitialized zero balance.
-  const dashboardRemainingAmount = currentCycle?.status === "SCHEDULED" && lastCompletedCycle
-    ? lastCompletedRemainingAmount
-    : roundRupees(currentCycle?.remainingAmount ?? currentCycle?.openingRemainingAmount ?? 0);
+  const dashboardRemainingSummary = currentCycle
+    ? await getCycleRemainingSummary(currentCycle)
+    : { currentCycleRemainingAmount: 0, lastRemainingAmount: lastCompletedRemainingAmount, lastInterestAmount: lastCompletedInterestAmount, lastRemainingAmountWithInterest: roundRupees(lastCompletedRemainingAmount + lastCompletedInterestAmount), totalRemainingAmount: roundRupees(lastCompletedRemainingAmount + lastCompletedInterestAmount) };
   const cycleNumbers = new Map(cycles.map((cycle) => [cycle._id.toString(), cycle.bhicNumber]));
   const winnerByMember = new Map();
   for (const winner of winners) {
@@ -1961,11 +1999,15 @@ export const getGroupDashboard = async (groupId, userId) => {
     summary: {
       totalFund: group.totalBhicAmount,
       baseTotalFund: group.totalBhicAmount,
-      remainingAmount: dashboardRemainingAmount,
-      totalInterestAmount: lastCompletedInterestAmount,
+      remainingAmount: dashboardRemainingSummary.totalRemainingAmount,
+      currentCycleRemainingAmount: dashboardRemainingSummary.currentCycleRemainingAmount,
+      lastRemainingAmount: dashboardRemainingSummary.lastRemainingAmount,
+      lastInterestAmount: dashboardRemainingSummary.lastInterestAmount,
+      lastRemainingAmountWithInterest: dashboardRemainingSummary.lastRemainingAmountWithInterest,
+      totalRemainingAmount: dashboardRemainingSummary.totalRemainingAmount,
       lastCompletedCycleNumber: lastCompletedCycle?.bhicNumber || null,
-      lastCompletedRemainingAmount,
-      lastCompletedTotalInterestAmount: lastCompletedInterestAmount,
+      lastCompletedRemainingAmount: dashboardRemainingSummary.lastRemainingAmount,
+      lastCompletedTotalInterestAmount: dashboardRemainingSummary.lastInterestAmount,
       totalCollected: collectionState?.totalCollected || 0,
       totalOutstanding: collectionState?.totalOutstanding || 0,
       totalMembers: memberCount,
@@ -1979,6 +2021,9 @@ export const getGroupDashboard = async (groupId, userId) => {
       baseTotalAmount: group.totalBhicAmount,
       openingRemainingAmount: currentCycle.openingRemainingAmount || 0,
       remainingAmount: currentCycle.remainingAmount || currentCycle.openingRemainingAmount || 0,
+      currentCycleRemainingAmount: dashboardRemainingSummary.currentCycleRemainingAmount,
+      lastRemainingAmountWithInterest: dashboardRemainingSummary.lastRemainingAmountWithInterest,
+      totalRemainingAmount: dashboardRemainingSummary.totalRemainingAmount,
       nextScheduledDateTime: currentCycle.scheduledStart,
     } : null,
     scheduledStart: currentCycle?.scheduledStart || null,

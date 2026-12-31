@@ -837,6 +837,29 @@ The server recalculates `interestAmount = baseAmount × interestRate / 100` and 
 
 Distribution responses use camelCase and include `id`, `cycleId`, `distributionDate`, `distributionTime`, `timezone`, `createdAt`, `updatedAt`, and item `id`/`baseAmount`/`finalAmount`. Publishing is transactional and idempotent: it creates one ledger entry per item, sets the cycle to `DISTRIBUTION_PUBLISHED`, and a repeated publish returns the existing distribution. `/complete` then requires that published state and all item ledger references, and is also idempotent.
 
+### Remaining amount decision fields
+
+Winner-selection, cycle, completion-decision, and organizer-dashboard responses expose the same backend-calculated fields:
+
+```json
+{
+  "currentCycleRemainingAmount": 70000,
+  "lastRemainingAmount": 60000,
+  "lastInterestAmount": 1200,
+  "lastRemainingAmountWithInterest": 61200,
+  "totalRemainingAmount": 131200
+}
+```
+
+The calculation is applied for every Bhishi cycle:
+
+```text
+lastRemainingAmountWithInterest = lastRemainingAmount + lastInterestAmount
+totalRemainingAmount = currentCycleRemainingAmount + lastRemainingAmountWithInterest
+```
+
+When the organizer chooses `DISTRIBUTE_REMAINING`, the distribution draft source amount is `totalRemainingAmount`, not only the current cycle balance. When `START_NEXT_CYCLE` is chosen, the same total is persisted as the carry-forward amount.
+
 ## 16. Notification API
 
 ### GET `/notifications`
